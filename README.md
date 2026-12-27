@@ -23,6 +23,24 @@ This hub, the [iOS client](ios/README.md) and the [Android client](android/READM
 
 The iOS app is in TestFlight, internal group only, build 1.0 (5). The pilot is one device per household: a second device or a reinstall reaches a locked private-node screen by design (vault `81`). A second option, deriving the ledger key from the passkey, is to be measured by the procedure in vault `81` §6 before anything is built; the two-device measurement has not yet run.
 
+## Building the authenticated member Inbox
+
+```sh
+bun scripts/build-member-web.ts /path/to/member-web-assets
+```
+
+Serve the generated `index.html` at `/member-web/` and `app.js` at `/member-web/app.js` on the HTTPS origin configured in the hosted Valence member service. Route the Inbox endpoints to the member service on the same origin. The Inbox uses `/auth/*`, `/offers`, `/offers/{id}` and its `/approval` and `/statement` children, `/_node/mandates/{id}`, `/member/mandates/{list,prepare,submit}`, `/member/decisions/prepare`, `/member/withdrawals/prepare`, `/member/withdrawals/eligible/{offer}`, `/member/statements/prepare`, and `/member/operations/{id}` and its `/submit`, `/outcome` and `/cancel` children. Pass through its bearer authentication and private response headers. Serve the HTML with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and a Content Security Policy that includes `frame-ancestors 'none'`.
+
+For the existing Vercel member service, assemble the reviewed Valence API build and Inbox into one release directory.
+
+```sh
+bun scripts/build-member-web-release.ts production /path/to/reviewed/valence/experiments/member-postgres /path/to/built-valence-api "$REVIEWED_API_FINGERPRINT" /path/to/new-member-release
+```
+
+Use the same Valence revision for the package path and API build. Take the input fingerprint from the reviewed build log. The assembler checks the API identity and contents, binds the Inbox to the selected environment and writes the combined fingerprint to a new manifest. The handler serves the two Inbox assets with `no-store`, `nosniff` and a CSP that pins the stylesheet and script path. All existing API and native association requests remain with Valence. The build is local. Match the deployed fingerprint, custom origin, ingress headers and actual Bun runtime before treating a release as verified.
+
+This Inbox enrolls an invited passkey, signs in to a Valence member session, reads the presenters assigned to the session and signs out. In Limits, an invited member can review and sign their initial mandate. The browser confirms the recorded terms with an authenticated read. Valence requires the household and mandate binding before it accepts decisions. The onboarding server candidate creates that binding when a newly invited ordinary member signs the original mandate from first sign-in. Existing and imported mandates still need their established binding procedure. Presenter access still comes from the member’s invitation and server grants. Digital offers with a signed, bound mandate and a carriage quote can be kept for self or declined. With the Valence withdrawal discovery route, a member who signs in with the original passkey can withdraw the current eligible decision from a fresh tab. For an eligible physical delivery, the member can review the collection record, dispute used or missing goods, and approve the goods charge. The review shows carriage separately. The browser verifies the frozen review before and after passkey confirmation. The Inbox saves an unresolved submission’s operation ID, type and review or outcome digests in local browser storage before sending it. The same passkey can check its result from a fresh tab in that browser. Submitting requires browser storage and cross-tab locking. The browser removes the reference when it confirms the result or cancellation. Clearing browser data removes the reference. The build uses the `production` Valence environment by default. Set `ATARASY_MEMBER_WEB_ENVIRONMENT` for a controlled deployment with another environment name. The browser clears the session from page memory on exit. Existing reference households need an authorised account migration before using this Inbox for their existing records.
+
 ## Running the synthetic reference Hub
 
 ```

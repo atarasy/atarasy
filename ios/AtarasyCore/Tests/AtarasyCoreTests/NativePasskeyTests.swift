@@ -63,6 +63,36 @@ func capturedCeremony(_ name: String) throws -> MemberCeremony {
             XCTAssertThrowsError(try NativePasskeyOptions(ceremony: MemberCeremony(id: ceremony.id, expiresAt: 2000, publicKey: p), environment: environment, kind: .registration, now: 1000))
         }
     }
+    func testProtectedCeremoniesBuildOneTypedPasskeyRequest() throws {
+        let registration = try capturedCeremony("login-options")
+        let credentialID = Data([0x13, 0x27])
+        let challenge = Data(repeating: 0x44, count: 32)
+        let options: [String: MemberJSON] = [
+            "rpId": .string("unit.example"), "challenge": .string(PasskeyBytes.encode(challenge)),
+            "userVerification": .string("required"), "timeout": .integer(1_000),
+            "allowCredentials": .array([.object(["type": .string("public-key"), "id": .string(PasskeyBytes.encode(credentialID))])]),
+        ]
+        let kinds: [NativePasskeyOptions.Kind] = [.statement, .decision, .withdrawal, .recovery, .hostMove, .leave]
+        for kind in kinds {
+            let ceremony = MemberCeremony(id: registration.id, expiresAt: 2000, publicKey: options)
+            let checked = try NativePasskeyOptions(ceremony: ceremony, environment: environment, kind: kind, now: 1000)
+            let request = try XCTUnwrap(checked.request() as? ASAuthorizationPlatformPublicKeyCredentialAssertionRequest)
+            XCTAssertEqual(request.relyingPartyIdentifier, "unit.example")
+            XCTAssertEqual(request.challenge, challenge)
+            XCTAssertEqual(request.allowedCredentials.map(\.credentialID), [credentialID])
+            XCTAssertEqual(request.userVerificationPreference, .required)
+            for change in [
+                ["rpId": MemberJSON.string("different.example")],
+                ["userVerification": .string("preferred")],
+                ["allowCredentials": .array([])],
+                ["challenge": .string("AA")],
+            ] {
+                let invalid = MemberCeremony(id: registration.id, expiresAt: 2000, publicKey: options.merging(change) { _, newer in newer })
+                XCTAssertThrowsError(try NativePasskeyOptions(ceremony: invalid, environment: environment, kind: kind, now: 1000))
+            }
+        }
+    }
+
     func testMissingWindowDoesNotPresentSystemUI() async throws {
         let adapter = NativePasskeyAuthoriser(environment: environment, anchor: { nil }, now: { 1000 })
         do { _ = try await adapter.authorise(capturedCeremony("login-options"), kind: .assertion); XCTFail() }

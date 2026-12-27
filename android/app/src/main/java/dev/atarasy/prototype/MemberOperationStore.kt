@@ -136,27 +136,22 @@ class EncryptedFileMemberOperationStore(
     }
 
     override fun removeAll(household: String) = synchronized(lock) {
-        val files = directory.listFiles() ?: throw MemberFailure.Storage
-        val temporary = Regex("\\.([a-f0-9-]{36})\\.-?[0-9]+\\.tmp")
-        var failed = false
+        val files = directory.listFiles { file -> file.isFile && file.extension == "operation" } ?: throw MemberFailure.Storage
+        var complete = true
         for (file in files) {
-            val id = if (file.extension == "operation") file.nameWithoutExtension
-            else temporary.matchEntire(file.name)?.groupValues?.get(1) ?: continue
-            // A file this installation's key cannot open is left alone: it belongs to
-            // no household this device can name.
-            val handle = runCatching { canonicalId(id); readFile(id, file) }.getOrNull() ?: continue
-            if (handle.household == household && !file.delete() && file.exists()) failed = true
+            // Do not remove a file whose account scope cannot be established.
+            val handle = try { read(file.nameWithoutExtension) } catch (_: Exception) {
+                complete = false
+                continue
+            }
+            if (handle?.household == household && !file.delete() && file.exists()) complete = false
         }
-        if (failed) throw MemberFailure.Storage
+        if (!complete) throw MemberFailure.Storage
     }
 
     private fun read(id: String): MemberOperationHandle? {
         canonicalId(id); val target = File(directory, "$id.operation")
         if (!target.exists()) return null
-        return readFile(id, target)
-    }
-
-    private fun readFile(id: String, target: File): MemberOperationHandle {
         if (!target.isFile || target.length() !in 1..1_048_640) throw MemberFailure.Storage
         return try {
             val value = MemberOperationCodec.decode(cipher.open(target.readBytes(), aad(id)))

@@ -47,6 +47,47 @@ class MemberSessionClientTest {
         assertFalse(client.logout())
     }
 
+    @Test fun `foreground logout revokes the matching saved grant after a local lock`() = runBlocking {
+        val vault = MemorySessionVault(StoredMemberSession(token, info))
+        val transport = QueueTransport(environment, mutableListOf(response("/auth/logout", "", 204, null)))
+        val client = MemberSessionClient(environment, transport, vault) { 1_000 }
+
+        client.lockLocalAccess()
+        assertTrue(client.logout(info))
+        assertNull(vault.stored)
+        assertEquals("/auth/logout", transport.requests.single().path)
+        assertEquals(token, transport.requests.single().token)
+    }
+
+    @Test fun `logout removes local authority while the host acknowledgement is pending`() = runBlocking {
+        val vault = MemorySessionVault(StoredMemberSession(token, info))
+        val entered = CompletableDeferred<MemberHttpRequest>()
+        val acknowledged = CompletableDeferred<Unit>()
+        val transport = object : MemberHttpTransport {
+            override suspend fun send(request: MemberHttpRequest): MemberHttpResponse = when (request.path) {
+                "/auth/session" -> response(request.path, sessionJson())
+                "/auth/logout" -> {
+                    entered.complete(request)
+                    acknowledged.await()
+                    response(request.path, "", 204, null)
+                }
+                else -> error("Unexpected authenticated request: ${request.path}")
+            }
+        }
+        val client = MemberSessionClient(environment, transport, vault) { 1_000 }
+        client.restore(info.household)
+        val signingOut = async { client.logout(info) }
+        try {
+            assertEquals(token, entered.await().token)
+            assertNull(vault.stored)
+            assertEquals(MemberFailure.Expired, runCatching { client.activeInfo() }.exceptionOrNull())
+            assertFalse(signingOut.isCompleted)
+        } finally {
+            acknowledged.complete(Unit)
+        }
+        assertTrue(signingOut.await())
+    }
+
     @Test fun `unknown fields wrong scope redirects cache and revoked authority fail closed`() = runBlocking {
         val cases = listOf(
             response("/auth/session", sessionJson(",\"extra\":true")),

@@ -117,10 +117,7 @@ private enum ProposalRead: Sendable {
         clearDetail()
         var seen = Set<Data>()
         let presenters = session.presenters.filter { seen.insert(Data($0.utf8)).inserted }
-        let presenterKeys = presenters.map { Data($0.utf8) }
-        sources = presenters.enumerated().map { index, presenter in
-            MemberProposalSource(presenter: presenter, status: .loading, offers: [], verifiedAt: previous[presenterKeys[index]]?.verifiedAt)
-        }
+        sources = presenters.map { MemberProposalSource(presenter: $0, status: .loading, offers: [], verifiedAt: previous[Data($0.utf8)]?.verifiedAt) }
         loading = true
         defer { if generation == started { loading = false } }
         let service = self.service
@@ -147,15 +144,15 @@ private enum ProposalRead: Sendable {
                 if Task.isCancelled {
                     // A cancelled refresh is incomplete, never a checked empty list.
                     for index in sources.indices where sources[index].status == .loading {
-                        sources[index].offers = previous[presenterKeys[index]]?.offers ?? []
-                        sources[index].verifiedAt = previous[presenterKeys[index]]?.verifiedAt
+                        sources[index].offers = previous[Data(presenters[index].utf8)]?.offers ?? []
+                        sources[index].verifiedAt = previous[Data(presenters[index].utf8)]?.verifiedAt
                         sources[index].status = .unavailable
                     }
                     group.cancelAll(); continue
                 }
                 switch result {
                 case .success(let index, let rows): sources[index].offers = rows; sources[index].status = .available; sources[index].verifiedAt = now()
-                case .failed(let index): sources[index].offers = previous[presenterKeys[index]]?.offers ?? []; sources[index].verifiedAt = previous[presenterKeys[index]]?.verifiedAt; sources[index].status = .unavailable
+                case .failed(let index): sources[index].offers = previous[Data(presenters[index].utf8)]?.offers ?? []; sources[index].verifiedAt = previous[Data(presenters[index].utf8)]?.verifiedAt; sources[index].status = .unavailable
                 case .invalidSession: invalidate(); group.cancelAll(); continue
                 }
                 if next < presenters.count { enqueue(next); next += 1 }

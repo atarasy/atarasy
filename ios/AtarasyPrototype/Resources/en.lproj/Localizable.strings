@@ -201,6 +201,7 @@
 "Receipt: %@" = "Receipt: %@";
 "Recipient: %@" = "Recipient: %@";
 "Record" = "Record";
+"Recoverer household reference" = "Recoverer household reference";
 "Recoverer: %@" = "Recoverer: %@";
 "Recovery" = "Recovery";
 "Recovery has not been configured." = "Recovery has not been configured.";
@@ -223,6 +224,8 @@
 "Result not known yet" = "Result not known yet";
 "Retire source host access" = "Retire source host access";
 "Review" = "Review";
+"Review and approve recovery" = "Review and approve recovery";
+"Review and configure recovery" = "Review and configure recovery";
 "Review and sign" = "Review and sign";
 "Review and sign your limits" = "Review and sign your limits";
 "Review by %@" = "Review by %@";
@@ -240,7 +243,6 @@
 "Sharing" = "Sharing";
 "Shop terms" = "Shop terms";
 "Show the settlement" = "Show the settlement";
-"Setting up and approving recovery are temporarily unavailable." = "Setting up and approving recovery are temporarily unavailable.";
 "Sign in again from the Account tab." = "Sign in again from the Account tab.";
 "Sign in with passkey" = "Sign in with passkey";
 "Sign out" = "Sign out";
@@ -287,6 +289,7 @@
 "This account cannot be deleted yet" = "This account cannot be deleted yet";
 "This account's records open only on the device where you first signed in." = "This account's records open only on the device where you first signed in.";
 "This box has settled." = "This box has settled.";
+"This build has no independently delivered recovery notice channel, so recovery configuration remains closed." = "This build has no independently delivered recovery notice channel, so recovery configuration remains closed.";
 "This build is not connected to a member service." = "This build is not connected to a member service.";
 "This build is not connected to a member service. You can continue exploring the sample proposals." = "This build is not connected to a member service. You can continue exploring the sample proposals.";
 "This cannot be undone. You will be asked to confirm with your passkey." = "This cannot be undone. You will be asked to confirm with your passkey.";
@@ -322,8 +325,6 @@
 "Waiting for your choice" = "Waiting for your choice";
 "Waiting for your choice." = "Waiting for your choice.";
 "Waiting for your passkey" = "Waiting for your passkey";
-"Cleaning up this device" = "Cleaning up this device";
-"Retry device cleanup" = "Retry device cleanup";
 "Waiting for your signature" = "Waiting for your signature";
 "Went back at the swap." = "Went back at the swap.";
 "What you have shared" = "What you have shared";
@@ -358,3 +359,14 @@
 "Your own agent for things that arrive to be tried. You pay only for what you keep, and nothing is bought without your signature." = "Your own agent for things that arrive to be tried. You pay only for what you keep, and nothing is bought without your signature.";
 "Your recovery" = "Your recovery";
 "Your recovery policy" = "Your recovery policy";
+
+"Share this device’s helper fingerprint directly with the person you’re helping." = "Share this device’s helper fingerprint directly with the person you’re helping.";
+
+"Helper fingerprint received directly" = "Helper fingerprint received directly";
+
+"Share this device’s request fingerprint directly with your helper." = "Share this device’s request fingerprint directly with your helper.";
+
+"Request fingerprint received directly" = "Request fingerprint received directly";
+"Cancel pending move" = "Cancel pending move";
+"Cancel this recovery request with passkey" = "Cancel this recovery request with passkey";
+"Resume pending move" = "Resume pending move";

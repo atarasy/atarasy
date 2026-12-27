@@ -44,16 +44,18 @@ public struct MemberApproval: Codable, Equatable, Sendable {
               ["standing", "individual"].contains(value.mandate.kind), !value.mandate.scope.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               value.mandate.lapsesAt.map(ReviewValidation.safe) ?? true, value.mandate.kind != "standing" || value.mandate.lapsesAt != nil,
               value.candidates.count == detail.candidates.count else { throw MemberFailure.malformed }
+        let candidates = ReviewValidation.index(detail.candidates)
+        let disclosures = Set(value.disclosures.map { ReviewValidation.DisclosureScope($0.merchant, $0.product) })
         var ids = Set<Data>()
         for c in value.candidates {
             guard ids.insert(Data(c.id.utf8)).inserted,
-                  let source = detail.candidates.first(where: { ReviewValidation.same($0.id, c.id) }),
+                  let source = candidates[Data(c.id.utf8)],
                   ReviewValidation.matches(source, product: c.product, merchant: c.merchant, maker: c.maker, ships: c.ships, giver: c.givenBy, quantity: c.quantity, unitPrice: c.unitPrice, valence: c.valence),
                   c.isExploration == source.isExploration, !c.alternatives.isEmpty,
                   ReviewValidation.sameOptional(c.name, source.name), ReviewValidation.sameOptional(c.variant, source.variant),
                   c.alternatives.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
                   !c.argumentAgainst.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  ReviewValidation.governs(c.disclosure, candidate: source, blocks: value.disclosures) else { throw MemberFailure.malformed }
+                  ReviewValidation.governs(c.disclosure, candidate: source, blocks: disclosures) else { throw MemberFailure.malformed }
         }
         let reasons = ["auto_renewal", "obstructed_cancellation", "manufactured_scarcity", "late_price", "outside_mandate", "declined_before"]
         guard value.excluded.allSatisfy({ !$0.product.isEmpty && reasons.contains($0.reason) }) else { throw MemberFailure.malformed }
@@ -83,15 +85,17 @@ public struct MemberStatement: Decodable, Equatable, Sendable {
         let eligible = detail.candidates.filter { ["kept", "defaulted", "consumed"].contains($0.valence) }
         // A `lost` candidate is on the statement only where the collection recorded it missing, which the detail
         // cannot say, so lost lines are checked against lost candidates and every other eligible line must be present.
-        let lost = detail.candidates.filter { $0.valence == "lost" }
+        let candidates = ReviewValidation.index(detail.candidates)
+        let disclosures = Set(value.disclosures.map { ReviewValidation.DisclosureScope($0.merchant, $0.product) })
         guard value.lines.filter({ $0.valence != "lost" }).count == eligible.count, ReviewValidation.sameDisclosures(value.disclosures, detail.disclosures), value.carriage.map(ReviewValidation.safe) ?? true else { throw MemberFailure.malformed }
         var ids = Set<Data>()
         for line in value.lines {
             guard ids.insert(Data(line.candidate.utf8)).inserted,
-                  let source = (line.valence == "lost" ? lost : eligible).first(where: { ReviewValidation.same($0.id, line.candidate) }),
+                  ["kept", "defaulted", "consumed", "lost"].contains(line.valence),
+                  let source = candidates[Data(line.candidate.utf8)],
                   ReviewValidation.matches(source, product: line.product, merchant: line.merchant, maker: line.maker, ships: line.ships, giver: line.givenBy, quantity: line.quantity, unitPrice: line.unitPrice, valence: line.valence),
                   ReviewValidation.sameOptional(line.name, source.name), ReviewValidation.sameOptional(line.variant, source.variant),
-                  ReviewValidation.governs(line.disclosure, candidate: source, blocks: value.disclosures), ReviewValidation.safe(line.amount) else { throw MemberFailure.malformed }
+                  ReviewValidation.governs(line.disclosure, candidate: source, blocks: disclosures), ReviewValidation.safe(line.amount) else { throw MemberFailure.malformed }
             if line.valence == "lost" {
                 // Never charged, and a missing record always carries the collection's note.
                 guard line.amount == 0, let note = line.note, !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw MemberFailure.malformed }
@@ -180,9 +184,20 @@ enum ReviewValidation {
     static func matches(_ c: MemberOfferDetail.Candidate, product: String, merchant: String, maker: String, ships: String, giver: String?, quantity: Int64, unitPrice: Int64, valence: String) -> Bool {
         same(c.product, product) && same(c.merchant, merchant) && same(c.maker, maker) && same(c.ships, ships) && sameOptional(c.givenBy, giver) && c.quantity == quantity && c.unitPrice == unitPrice && same(c.valence, valence)
     }
-    static func governs(_ reference: MemberDisclosureReference, candidate: MemberOfferDetail.Candidate, blocks: [MemberOfferDetail.Disclosure]) -> Bool {
-        let relevant = blocks.filter { same($0.merchant, candidate.merchant) }
-        let product = relevant.contains { sameOptional($0.product, candidate.product) } ? candidate.product : nil
-        return same(reference.merchant, candidate.merchant) && sameOptional(reference.product, product) && relevant.contains { sameOptional($0.product, product) }
+    static func index(_ candidates: [MemberOfferDetail.Candidate]) -> [Data: MemberOfferDetail.Candidate] {
+        Dictionary(candidates.map { (Data($0.id.utf8), $0) }, uniquingKeysWith: { first, _ in first })
+    }
+    struct DisclosureScope: Hashable {
+        let merchant: Data
+        let product: Data?
+        init(_ merchant: String, _ product: String?) {
+            self.merchant = Data(merchant.utf8)
+            self.product = product.map { Data($0.utf8) }
+        }
+    }
+    static func governs(_ reference: MemberDisclosureReference, candidate: MemberOfferDetail.Candidate, blocks: Set<DisclosureScope>) -> Bool {
+        let product = DisclosureScope(candidate.merchant, candidate.product)
+        let expected = blocks.contains(product) ? product : DisclosureScope(candidate.merchant, nil)
+        return blocks.contains(expected) && DisclosureScope(reference.merchant, reference.product) == expected
     }
 }

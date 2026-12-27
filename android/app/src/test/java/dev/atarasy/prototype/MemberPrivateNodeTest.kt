@@ -57,38 +57,6 @@ class MemberPrivateNodeTest {
         assertThrows(MemberFailure.Storage::class.java) { MemberPrivateNodeCrypto(ByteArray(32) { 1 }).open(record, environment, root.getValue("household").jsonPrimitive.content) }
     }
 
-    @Test fun `incomplete host imports leave the key vault empty and the node locked`() = runBlocking {
-        val session = MemberSessionInfo("move-session", "key:move-household", emptyList(), 9_000)
-        val target = MemberEnvironment.create("move", "https://target.example")
-        val targetHost = NodeTransport(target, session)
-        val sessions = MemberSessionClient(target, targetHost, DecisionVault(StoredMemberSession("amr1_" + "A".repeat(43), session))) { 1_000 }
-        sessions.restore(session.household)
-        val directory = Files.createTempDirectory("atarasy-incomplete-import-").toFile()
-        try {
-            val wrapping = SecretKeySpec(ByteArray(32) { 2 }, "AES")
-            val vault = EncryptedFilePrivateNodeKeyVault(directory, AesGcmEnvelopeCipher { wrapping })
-            val node = MemberPrivateNode(target, MemberPrivateNodeRemote(sessions), vault)
-            val key = ByteArray(32) { 3 }
-            val codec = MemberPrivateNodeCrypto(key)
-            val firstID = MemberPrivateNode.BOOTSTRAP_ID
-            val secondID = "22222222-2222-4222-8222-222222222222"
-            val first = MemberPrivateNodeRecord(firstID, 1, 1_000, codec.seal(MemberPrivateNode.BOOTSTRAP, target, session.household, firstID, 1))
-            val second = MemberPrivateNodeRecord(secondID, 1, 1_000, codec.seal("a private record".toByteArray(), target, session.household, secondID, 1))
-            val move = MemberPrivateNodeMove(key, emptyList(), listOf(first, second), emptyMap())
-
-            targetHost.records[firstID] = first
-            assertThrows(MemberFailure.ScopeMismatch::class.java) { runBlocking { node.installImportedKey(move, session) } }
-            assertEquals(null, vault.load(MemberPrivateNodeCodec.scope(target, session.household)))
-            assertEquals(MemberPrivateNodeState.LOCKED, node.state)
-
-            targetHost.records[secondID] = second.copy(updatedAt = 1_001)
-            node.installImportedKey(move, session)
-            assertEquals(MemberPrivateNodeState.READY, node.state)
-        } finally {
-            directory.deleteRecursively()
-        }
-    }
-
     @Test fun `node bootstraps writes locks and requires recovery when its device key is missing`() = runBlocking {
         val session = MemberSessionInfo("private-session", "key:private-household", emptyList(), 9_000)
         val transport = NodeTransport(environment, session)
@@ -119,6 +87,11 @@ class MemberPrivateNodeTest {
         // wrong, as opposed to the local vault failing to read or write.
         assertThrows(MemberFailure.KeyMismatch::class.java) { runBlocking { replacement.installRecoveredKey(ByteArray(32) { 9 }, session) } }
         replacement.installRecoveredKey(recoveryKey, session); assertTrue(replacement.read(id).contentEquals(clear))
+        replacement.verifyMoveRecords(move.source, session)
+        replacement.write(id = id, expectedRevision = 1, clear = "later source edit".toByteArray())
+        assertThrows(MemberFailure.ScopeMismatch::class.java) {
+            runBlocking { replacement.verifyMoveRecords(move.source, session) }
+        }
         firstDirectory.deleteRecursively(); replacementDirectory.deleteRecursively()
         Unit
     }
@@ -132,6 +105,7 @@ class MemberPrivateNodeTest {
     private class ForeignPrivateNodeKeyVault(private val key: ByteArray = ByteArray(32) { 7 }) : MemberPrivateNodeKeyVault {
         override fun load(scope: String): ByteArray = key
         override fun create(scope: String): ByteArray = key
+        override fun forget(scope: String) {}
         override fun install(scope: String, key: ByteArray) {}
     }
 

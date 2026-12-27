@@ -16,6 +16,8 @@
 "Permissions could not be checked. Refresh to see current access." = "許可を確認できませんでした。更新して現在の状態を確認してください。";
 "Recovery is complete. The separate notice was delivered." = "別の通知が届き、復旧が完了しました。";
 "Recovery is not complete. Your existing records have not been replaced." = "復旧は完了していません。いまの記録は置き換えていません。";
+"Recovery is set up with this device, your helper and the host." = "この端末、手助けする人、保管先の3者で復旧を設定しました。";
+"Recovery needs a separate notice channel and a different person to help." = "復旧には、別の通知手段と、別の手助けする人が必要です。";
 "Recovery status refreshed." = "復旧の状態を更新しました。";
 "Requests checked." = "依頼を確認しました。";
 "Requests could not be checked. Refresh to try again." = "依頼を確認できませんでした。更新してもう一度お試しください。";
@@ -52,6 +54,7 @@
 "Waiting for your helper and the separate notice." = "手助けする人と別の通知を待っています。";
 "We could not confirm that the review was closed. Check the result." = "確認を閉じられたか分かりませんでした。結果を確認してください。";
 "We could not confirm that your old host was closed. Do not move again. Check both hosts first." = "以前の保管先を閉じられたか確認できませんでした。移動をやり直さず、まず両方の状態を確認してください。";
+"Account deletion was not submitted. Refresh account status and try again." = "アカウント削除は送信されませんでした。状態を更新してから、もう一度お試しください。";
 "We could not confirm the deletion. Check your account status before trying again." = "削除を確認できませんでした。アカウントの状態を確認してからお試しください。";
 "We could not confirm the deletion. Do not repeat it. Refresh the account status first." = "削除の結果を確認できませんでした。繰り返さず、まずアカウントの状態を更新してください。";
 "We could not confirm the result. Check this request again before doing anything else." = "結果を確認できませんでした。ほかの操作の前にこの依頼をもう一度確認してください。";
@@ -64,9 +67,7 @@
 "We could not read the result. Check again later, and do not send it again." = "結果を読み込めませんでした。時間をおいて確認し、送り直さないでください。";
 "We could not read the result. Check again later. A statement signed with another passkey cannot be read here. Do not sign this one again." = "結果を読み込めませんでした。時間をおいて確認してください。別のパスキーで署名した明細はここでは読めません。同じ明細に署名し直さないでください。";
 "You have been signed out. Sign in again." = "サインアウトされました。もう一度サインインしてください。";
-"Your host confirmed the deletion. Cleanup on this device is pending." = "接続先でアカウントの削除が確認できました。この端末のデータ消去は完了していません。";
-"Your account was deleted at the host. This app cleared its local account data." = "接続先でアカウントを削除し、このアプリに保存していたアカウントデータを消去しました。";
-"Device cleanup could not be finished. Try cleaning up this device again." = "この端末のデータを消去できませんでした。もう一度お試しください。";
+"Your approval was recorded. It gives no access to everyday records." = "承認を記録しました。普段の記録を見る権限にはなりません。";
 "Your copy is ready to save." = "保存用のコピーができました。";
 "Your data has moved. Sign in at the new host." = "データの移動が終わりました。移動先でサインインしてください。";
 "Your decision was cancelled. Refresh the proposal before choosing again." = "決定を取り消しました。もう一度選ぶ前にご提案を更新してください。";
@@ -92,3 +93,12 @@
 "Request declined. Nothing was shared." = "依頼を断りました。何も提供していません。";
 "This device's key does not match your encrypted records. They may have been set up on another device. Use Recovery, or delete this account and join again with a new invitation." = "この端末の鍵が、暗号化された記録と合いません。別の端末で先に設定された可能性があります。「復旧」を使うか、このアカウントを削除して新しい招待で登録し直してください。";
 "Your records could not be opened on this device. Check your connection and try again." = "この端末で記録を開けませんでした。通信状態を確認して、もう一度お試しください。";
+
+"The recovery fingerprint does not match. No share was sent." = "復旧用の確認コードが一致しません。復旧データは送信されていません。";
+"The host deleted your account. This device is signed out." = "ホスト上のアカウントを削除しました。この端末はサインアウトしています。";
+"The host deleted your account. Some saved data on this device could not be removed." = "ホスト上のアカウントを削除しました。この端末に一部の保存データが残っています。";
+
+"This device still needs to remove saved data from a deleted account. Try again before signing in." = "退会したアカウントの保存データが端末に残っています。サインインする前にもう一度実行してください。";
+"Recovery request cancelled. You can begin a new request." = "復旧申請を取り消しました。新たに申請できます。";
+"The move is still pending. Try again when both hosts are available." = "移動は保留中です。両方の保管先が使えるようになったら、もう一度お試しください。";
+"The move was cancelled. Your current host is unchanged." = "移動を取り消しました。いまの保管先は変わっていません。";

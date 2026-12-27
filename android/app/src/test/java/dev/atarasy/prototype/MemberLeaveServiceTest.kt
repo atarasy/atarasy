@@ -1,6 +1,10 @@
 package dev.atarasy.prototype
 
+import java.nio.file.Files
 import java.util.Base64
+import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -8,6 +12,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -94,6 +99,49 @@ class MemberLeaveServiceTest {
         // host move's source access ends once `MemberHostMoveService.retire` succeeds.
         assertThrows(MemberFailure.Expired::class.java) { runBlocking { sessions.activeInfo() } }
         Unit
+    }
+
+    @Test fun `a confirmed receipt survives background lock and caller cancellation`() = runBlocking {
+        val directory = Files.createTempDirectory("atarasy-late-leave-receipt-").toFile()
+        val received = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        try {
+            val wrapping = AesGcmEnvelopeCipher { SecretKeySpec(ByteArray(32), "AES") }
+            val vault = EncryptedFileSessionVault(directory, wrapping)
+            val other = info.copy(id = "other-session", household = "key:other-household")
+            vault.save(environment, StoredMemberSession(token, info))
+            vault.save(environment, StoredMemberSession(token, other))
+            val transport = object : MemberHttpTransport {
+                override suspend fun send(request: MemberHttpRequest): MemberHttpResponse = when (request.path) {
+                    "/auth/session" -> response(request.path, sessionJson())
+                    "/member/account/leave/prepare" -> response(request.path, prepareReply())
+                    "/member/account/leave/submit" -> {
+                        assertEquals(token, request.token)
+                        received.complete(Unit)
+                        release.await()
+                        response(request.path, leftReply())
+                    }
+                    else -> error("Unexpected transport call")
+                }
+            }
+            val sessions = MemberSessionClient(environment, transport, vault) { 1_800_000_000_000 }
+            sessions.restore(household)
+            val service = MemberLeaveService(environment, sessions, now = { 1_800_000_000_000 })
+            val prepared = service.prepare()
+            val submission = launch { service.submit(prepared, assertionFor(prepared)) }
+            received.await()
+            sessions.lockLocalAccess()
+            submission.cancel()
+            release.complete(Unit)
+            submission.join()
+
+            assertEquals(household, vault.pendingCleanup(environment))
+            assertNull(vault.load(environment, household))
+            assertEquals(other, vault.load(environment, other.household)?.info)
+        } finally {
+            release.complete(Unit)
+            directory.deleteRecursively()
+        }
     }
 
     @Test fun `submit sends the preparation id alongside the assertion`() = runBlocking {

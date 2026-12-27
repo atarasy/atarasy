@@ -1,5 +1,5 @@
-import SwiftUI
 import Combine
+import SwiftUI
 import AtarasyCore
 
 /// The member's app once an account object exists: the entry screen while signed out, and
@@ -64,7 +64,10 @@ struct MemberEntryView: View {
                         .buttonStyle(.bordered).controlSize(.large)
                         .accessibilityIdentifier("memberShowInvitation")
                 }
-                .disabled(account.localDeletionPending)
+                if let hostMove = account.hostMove, hostMove.canResume {
+                    NavigationLink("Resume pending move") { MemberHostMoveView(model: hostMove) }
+                        .accessibilityIdentifier("memberResumeHostMove")
+                }
                 if showingInvitation {
                     MemberCard {
                         Text("Enter the invitation code you were given. A passkey is created on this device; no password is used.").font(.subheadline)
@@ -76,23 +79,17 @@ struct MemberEntryView: View {
                             let supplied = invitation; invitation = ""
                             perform { await account.enrol(invitation: supplied) }
                         }
-                        .buttonStyle(.borderedProminent).disabled(invitation.isEmpty || account.localDeletionPending).accessibilityIdentifier("memberEnrol")
+                        .buttonStyle(.borderedProminent).disabled(invitation.isEmpty).accessibilityIdentifier("memberEnrol")
                     }
                 }
-                if account.busy {
-                    let progress: LocalizedStringKey = account.localDeletionPending ? "Cleaning up this device" : "Waiting for your passkey"
-                    ProgressView(progress).frame(maxWidth: .infinity)
-                }
+                if account.busy { ProgressView("Waiting for your passkey").frame(maxWidth: .infinity) }
                 if !account.notice.isEmpty { MemberBanner(text: account.notice, systemImage: "info.circle", tint: .blue).accessibilityIdentifier("memberNotice") }
-                if account.localDeletionPending {
-                    Button("Retry device cleanup") { perform { await account.retryLocalAccountDeletion() } }
-                }
                 DisclosureGroup("Having trouble signing in?", isExpanded: $showingTrouble) {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Support may ask you for the account reference shown under Account on a device where you are signed in. It does not sign you in by itself.").font(.footnote).foregroundStyle(.secondary)
                         TextField("Account reference", text: $household).textInputAutocapitalization(.never).autocorrectionDisabled().textFieldStyle(.roundedBorder)
                         Button("Restore session") { let selected = household; perform { await account.restore(household: selected) } }
-                            .disabled(household.isEmpty || account.localDeletionPending).accessibilityIdentifier("memberRestore")
+                            .disabled(household.isEmpty).accessibilityIdentifier("memberRestore")
                     }.padding(.top, 8)
                 }
                 .font(.subheadline)

@@ -118,6 +118,32 @@ object MemberRecoveryPackets {
             cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce)); cipher.updateAAD(aad); cipher.doFinal(sealed)
         } catch (failure: Exception) { if (failure is MemberFailure) throw failure else throw MemberFailure.Storage }
     }
+    fun sealRelease(share: MemberRecoveryShare, helper: MemberRecoveryKeyPair, requester: String, context: MemberRecoveryPacketContext): String {
+        if (share.participant != MemberRecoveryParticipant.RECOVERER) throw MemberFailure.Malformed
+        val tag = releaseTag(share.bytes, helper, requester, helper.publicKey, requester, context)
+        return seal(share.bytes + tag, requester, context)
+    }
+
+    fun openRelease(encoded: String, requester: MemberRecoveryKeyPair, helper: String, context: MemberRecoveryPacketContext): MemberRecoveryShare {
+        val clear = open(encoded, requester, context)
+        if (clear.size != 96) throw MemberFailure.Storage
+        val share = clear.copyOfRange(0, 64)
+        val expected = releaseTag(share, requester, helper, helper, requester.publicKey, context)
+        if (!MessageDigest.isEqual(expected, clear.copyOfRange(64, 96))) throw MemberFailure.Storage
+        return MemberRecoveryShare(MemberRecoveryParticipant.RECOVERER, share)
+    }
+
+    private fun releaseTag(share: ByteArray, local: MemberRecoveryKeyPair, peer: String, helper: String, requester: String, context: MemberRecoveryPacketContext): ByteArray {
+        if (context.purpose != "requester-release" || helper == requester) throw MemberFailure.Malformed
+        // Ephemeral packet encryption authenticates ciphertext integrity. The static agreement binds the share to the confirmed helper.
+        val info = JsonArray(listOf("atarasy.member-recovery-release-auth.1", context.owner, context.recoverer,
+            context.reference, context.epoch.toString(), helper, requester).map(::JsonPrimitive)).toString().toByteArray()
+        val privateKey = KeyFactory.getInstance("EC").generatePrivate(PKCS8EncodedKeySpec(local.privateKeyPkcs8))
+        val shared = KeyAgreement.getInstance("ECDH").apply { init(privateKey); doPhase(decodePublic(peer), true) }.generateSecret()
+        val key = hkdf(shared, ByteArray(32), info)
+        return Mac.getInstance("HmacSHA256").apply { init(SecretKeySpec(key, "HmacSHA256")) }.doFinal(share)
+    }
+
     fun keyDigest(publicKey: String) = MemberPrivateNodeCodec.b64(MessageDigest.getInstance("SHA-256").digest(JsonArray(listOf(JsonPrimitive("atarasy.member-recovery-key.1"), JsonPrimitive(publicKey))).toString().toByteArray()))
     private fun aad(value: MemberRecoveryPacketContext): ByteArray {
         if (listOf(value.purpose, value.owner, value.recoverer, value.reference).any { it.isEmpty() } || value.epoch <= 0) throw MemberFailure.Malformed

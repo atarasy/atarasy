@@ -100,8 +100,9 @@
     <string name="account_sharing">Sharing</string>
     <string name="account_your_data">Your data</string>
     <string name="account_sign_out">Sign out</string>
-    <string name="account_sign_out_pending">Signing out…</string>
-    <string name="account_sign_out_unconfirmed">The host did not confirm sign-out. The account is locked on this device.</string>
+    <string name="account_logout_pending">Signing out…</string>
+    <string name="account_logout_remote_unconfirmed">Signed out on this screen. The host did not confirm that the session ended.</string>
+    <string name="account_logout_storage_unconfirmed">Signed out on this screen. The app could not confirm removal of the saved session.</string>
     <string name="account_delete_account">Delete account</string>
     <string name="account_about_this_account">About this account</string>
     <string name="account_reference_label">Account reference, for support</string>
@@ -234,4 +235,11 @@
     <string name="leave_blocker_recovery_request_pending">A recovery request involving this household is still pending.</string>
     <string name="leave_blocker_permission_request_pending">A permission request involving this household is still pending.</string>
     <string name="leave_blocker_default">Something is still in progress.</string>
+    <string name="account_release_origin_unavailable">Member access is unavailable. This release has no approved member host.</string>
+    <string name="recovery_fingerprint_mismatch">The recovery fingerprint does not match. No share was sent.</string>
+    <string name="recovery_share_helper_fingerprint">Share this device’s helper fingerprint directly with the person you’re helping.</string>
+    <string name="recovery_enter_helper_fingerprint">Helper fingerprint received directly</string>
+    <string name="recovery_share_request_fingerprint">Share this device’s request fingerprint directly with your helper.</string>
+    <string name="recovery_enter_request_fingerprint">Request fingerprint received directly</string>
+    <string name="account_pending_cleanup">This device still needs to remove saved data from a deleted account. Try again before signing in.</string>
 </resources>

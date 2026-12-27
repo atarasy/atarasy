@@ -11,11 +11,11 @@ private func configuredMemberEnvironment() -> MemberEnvironment? {
           let url = URL(string: origin) else { return nil }
     return try? MemberEnvironment(name: name, origin: url)
 }
-private func configuredMoveTargetEnvironment() -> MemberEnvironment? {
+private func configuredMoveTargetEnvironment(from source: MemberEnvironment, fenced: Bool) -> MemberEnvironment? {
     guard let name = Bundle.main.object(forInfoDictionaryKey: "AtarasyMoveTargetEnvironment") as? String,
           let origin = Bundle.main.object(forInfoDictionaryKey: "AtarasyMoveTargetOrigin") as? String,
           let url = URL(string: origin) else { return nil }
-    return try? MemberEnvironment(name: name, origin: url)
+    return try? source.fencedMoveTarget(name: name, origin: url, enabled: fenced)
 }
 private func configuredAPNSEnvironment() -> MemberAPNSEnvironment? {
     guard let value = Bundle.main.object(forInfoDictionaryKey: "AtarasyAPNSEnvironment") as? String else { return nil }
@@ -125,7 +125,8 @@ private struct ConfiguredMemberAccount: View {
                 transport = base
                 #endif
                 let vault = try KeychainMemberSessionVault(namespace: "dev.atarasy.native")
-                let service = MemberClient(environment: environment, transport: transport, vault: vault)
+                let durableMove = (Bundle.main.object(forInfoDictionaryKey: "AtarasyFencedHostMove") as? String) == "YES"
+                let service = MemberClient(environment: environment, transport: transport, vault: vault, fencedHostMove: durableMove)
                 let reference = holder.window
                 let passkeys = NativePasskeyAuthoriser(environment: environment, anchor: { [weak reference] in reference?.window })
                 let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
@@ -141,17 +142,19 @@ private struct ConfiguredMemberAccount: View {
                 let withdrawals = MemberWithdrawalFlow(environment: environment, service: service, passkeys: passkeys, store: store)
                 let privateNode = MemberPrivateNode(environment: environment, service: service, vault: keys)
                 let recoveryVault = try KeychainMemberRecoveryMaterialVault(namespace: "dev.atarasy.native", installation: installation)
-                let recovery = MemberRecoveryFlow(environment: environment, service: service, privateNode: privateNode, passkeys: passkeys, vault: recoveryVault)
+                let noticeChannel = Bundle.main.object(forInfoDictionaryKey: "AtarasyRecoveryNoticeChannel") as? String
+                let recovery = MemberRecoveryFlow(environment: environment, service: service, privateNode: privateNode, passkeys: passkeys, vault: recoveryVault, noticeChannel: noticeChannel)
                 var hostMove: MemberHostMoveFlow?
-                if let targetEnvironment = configuredMoveTargetEnvironment(), targetEnvironment != environment {
-                    let targetTransport = try URLSessionMemberTransport(timeout: 30, maximumResponseBytes: 8_000_000), targetService = MemberClient(environment: targetEnvironment, transport: targetTransport, vault: vault)
+                if let targetEnvironment = configuredMoveTargetEnvironment(from: environment, fenced: durableMove) {
+                    let targetTransport = try URLSessionMemberTransport(timeout: 30, maximumResponseBytes: 8_000_000), targetService = MemberClient(environment: targetEnvironment, transport: targetTransport, vault: TransientMemberSessionVault(), fencedHostMove: durableMove)
                     let targetPasskeys = NativePasskeyAuthoriser(environment: targetEnvironment, anchor: { [weak reference] in reference?.window }), targetNode = MemberPrivateNode(environment: targetEnvironment, service: targetService, vault: keys)
-                    hostMove = MemberHostMoveFlow(sourceEnvironment: environment, targetEnvironment: targetEnvironment, source: service, target: targetService, sourceNode: privateNode, targetNode: targetNode, sourcePasskeys: passkeys, targetPasskeys: targetPasskeys)
+                    hostMove = MemberHostMoveFlow(sourceEnvironment: environment, targetEnvironment: targetEnvironment, source: service, target: targetService, sourceNode: privateNode, targetNode: targetNode, sourcePasskeys: passkeys, targetPasskeys: targetPasskeys, journal: durableMove ? vault : nil)
                 }
-                let deletionJournal = try MemberLocalDeletionJournal(directory: support.appendingPathComponent("MemberLocalDeletion", isDirectory: true), environment: environment)
-                let account = MemberAccount(service: service, passkeys: passkeys, statements: statements, decisions: decisions, withdrawals: withdrawals, permissions: MemberPermissions(service: service), permissionRequests: MemberPermissionRequests(service: service), privateNode: privateNode, recovery: recovery, hostMove: hostMove, operations: store, deletionJournal: deletionJournal)
+                let leaveConfirmation = (Bundle.main.object(forInfoDictionaryKey: "AtarasyLeaveConfirmation") as? String) == "YES"
+                let account = MemberAccount(service: service, passkeys: passkeys, statements: statements, decisions: decisions, withdrawals: withdrawals, permissions: MemberPermissions(service: service), permissionRequests: MemberPermissionRequests(service: service), privateNode: privateNode, recovery: recovery, hostMove: hostMove, operations: store, cleanupJournal: (vault, environment), confirmAfterRestart: leaveConfirmation)
+                await account.retryPendingCleanup()
+                guard !Task.isCancelled else { return }
                 holder.account = account
-                await account.retryLocalAccountDeletion()
             } catch { dismiss() }
         }
         .task(id: refreshRegistrationID) {
@@ -219,7 +222,7 @@ struct MemberLeaveSheet: View {
                 } message: {
                     Text("This cannot be undone. You will be asked to confirm with your passkey.")
                 }
-            case .done, .localCleanupPending:
+            case .done:
                 Section("Account deleted") {
                     Text(account.leaveNotice).accessibilityIdentifier("leaveDoneNotice")
                     Button("Done") { dismiss() }.accessibilityIdentifier("leaveDone")
@@ -296,13 +299,20 @@ struct MemberHostMoveView: View {
                 Text(model.phase == .readyToRetire ? "The target is verified. Source access remains active until the final signed retirement." : "A failed or interrupted import does not retire source access.")
             }
             Section {
-                Button("Import and verify target") { Task { await model.prepare() } }.disabled([.signingIntoTarget, .exporting, .importing, .verifying, .retiring, .completed, .readyToRetire].contains(model.phase)).accessibilityIdentifier("hostMovePrepare")
+                Button("Import and verify target") { Task { await model.prepare() } }.disabled(!model.canStartMove || [.signingIntoTarget, .exporting, .importing, .verifying, .retiring, .completed, .readyToRetire].contains(model.phase)).accessibilityIdentifier("hostMovePrepare")
+                if model.canResume && [.idle, .unresolved, .sourceRetained].contains(model.phase) {
+                    Button("Resume pending move") { Task { await model.resumePendingMove() } }.accessibilityIdentifier("hostMoveResume")
+                    if model.canCancelPendingMove {
+                        Button("Cancel pending move") { Task { await model.cancelPendingMove() } }.accessibilityIdentifier("hostMoveCancel")
+                    }
+                }
                 if model.phase == .readyToRetire { Button("Retire source host access", role: .destructive) { Task { await model.retireSource() } }.accessibilityIdentifier("hostMoveRetire") }
                 if [.signingIntoTarget, .exporting, .importing, .verifying, .retiring].contains(model.phase) { ProgressView() }
                 if !model.notice.isEmpty { Text(model.notice).accessibilityIdentifier("hostMoveNotice") }
             }
         }
         .navigationTitle("Move Host")
+        .onDisappear { model.pause() }
         .interactiveDismissDisabled([.importing, .verifying, .retiring].contains(model.phase))
     }
 }
@@ -310,11 +320,18 @@ struct MemberHostMoveView: View {
 struct MemberRecoveryView: View {
     @ObservedObject var model: MemberRecoveryFlow
     let recoveryRequired: Bool
+    @State private var recoverer = ""
+    @State private var helperFingerprint = ""
+    @State private var requesterFingerprints: [String: String] = [:]
     var body: some View {
         Form {
             Section("Recovery role") {
                 if model.keyStatus?.publicKey == nil { Text("This device has no recovery-only encryption key.") }
                 else { Label("This device can receive a named recovery share", systemImage: "checkmark.shield") }
+                if let fingerprint = model.helperFingerprint {
+                    Text("Share this device’s helper fingerprint directly with the person you’re helping.")
+                    Text(fingerprint).font(.footnote.monospaced()).textSelection(.enabled)
+                }
                 Button("Enable this device as a recoverer") { Task { await model.registerRecoveryKey() } }
                     .disabled(model.busy || model.keyStatus?.publicKey != nil)
                     .accessibilityIdentifier("recoveryRegisterDevice")
@@ -325,12 +342,30 @@ struct MemberRecoveryView: View {
                     Text("Recoverer: \(configuration.recoverer ?? "Unavailable")").font(.footnote).textSelection(.enabled)
                     Text("Policy version \(configuration.epoch ?? 0)").font(.footnote)
                 } else { Text("Recovery has not been configured.") }
-                Text("Setting up and approving recovery are temporarily unavailable.").font(.footnote)
+                TextField("Recoverer household reference", text: $recoverer).textInputAutocapitalization(.never).autocorrectionDisabled()
+                TextField("Helper fingerprint received directly", text: $helperFingerprint)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                Button("Review and configure recovery") {
+                    let value = recoverer, fingerprint = helperFingerprint
+                    Task { await model.configure(recoverer: value, fingerprint: fingerprint) }
+                }
+                    .disabled(model.busy || recoverer.isEmpty || helperFingerprint.isEmpty || !model.canConfigure)
+                    .accessibilityIdentifier("recoveryConfigure")
+                if !model.canConfigure { Text("This build has no independently delivered recovery notice channel, so recovery configuration remains closed.").font(.footnote) }
             }
             if recoveryRequired {
                 Section("Restore this device") {
                     Text("A recovered passkey does not restore the encrypted records by itself.")
-                    Button("Begin lost-device recovery") { Task { await model.beginLostDeviceRecovery() } }.disabled(model.busy).accessibilityIdentifier("recoveryBegin")
+                    if let fingerprint = model.requesterFingerprint {
+                        Text("Share this device’s request fingerprint directly with your helper.")
+                        Text(fingerprint).font(.footnote.monospaced()).textSelection(.enabled)
+                    }
+                    Button("Begin lost-device recovery") {
+                        let fingerprint = helperFingerprint
+                        Task { await model.beginLostDeviceRecovery(fingerprint: fingerprint) }
+                    }
+                    .disabled(model.busy || model.configuration?.configured != true || helperFingerprint.isEmpty)
+                    .accessibilityIdentifier("recoveryBegin")
                 }
             }
             Section("Ceremonies") {
@@ -340,10 +375,34 @@ struct MemberRecoveryView: View {
                         Text(request.state.capitalized).font(.headline)
                         Text(request.owner == model.currentHousehold ? "Your recovery" : "Recovery requested by a person who named you").font(.subheadline)
                         Text("Policy version \(request.epoch)").font(.footnote)
+                        if request.recoverer == model.currentHousehold, request.state == "pending" {
+                            TextField("Request fingerprint received directly", text: Binding(
+                                get: { requesterFingerprints[request.id, default: ""] },
+                                set: { requesterFingerprints[request.id] = $0 }
+                            )).textInputAutocapitalization(.never).autocorrectionDisabled()
+                            Button("Review and approve recovery") {
+                                let fingerprint = requesterFingerprints[request.id, default: ""]
+                                Task { await model.approve(request, fingerprint: fingerprint) }
+                            }
+                            .disabled(model.busy || requesterFingerprints[request.id, default: ""].isEmpty)
+                            .buttonStyle(.borderless).accessibilityIdentifier("recoveryApprove")
+                        }
                         if request.owner == model.currentHousehold, request.state == "completed" {
-                            Button("Install recovered key") { Task { await model.finish(request) } }.buttonStyle(.borderless).accessibilityIdentifier("recoveryFinish")
+                            Button("Install recovered key") {
+                                let fingerprint = helperFingerprint
+                                Task { await model.finish(request, fingerprint: fingerprint) }
+                            }
+                            .disabled(model.busy || !recoveryRequired || helperFingerprint.isEmpty)
+                            .buttonStyle(.borderless).accessibilityIdentifier("recoveryFinish")
                         }
                         if request.owner == model.currentHousehold, request.state == "approved" { Text("The recoverer approved. The key remains unavailable until the independent notice is delivered.").font(.footnote) }
+                        if request.owner == model.currentHousehold, ["pending", "approved"].contains(request.state) {
+                            Button("Cancel this recovery request with passkey") {
+                                Task { await model.cancel(request) }
+                            }
+                            .disabled(model.busy)
+                            .buttonStyle(.borderless).accessibilityIdentifier("recoveryCancel")
+                        }
                     }
                 }
             }

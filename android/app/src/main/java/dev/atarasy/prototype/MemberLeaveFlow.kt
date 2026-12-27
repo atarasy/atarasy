@@ -1,51 +1,22 @@
 package dev.atarasy.prototype
 
-import java.io.File
-import java.io.FileOutputStream
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
-import java.util.concurrent.CancellationException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
-enum class MemberLeavePhase { IDLE, CHECKING_STATUS, BLOCKED, READY, SIGNING, DONE, FAILED, LOCAL_CLEANUP_PENDING }
+enum class MemberLeavePhase { IDLE, CHECKING_STATUS, BLOCKED, READY, SIGNING, DONE, FAILED }
 data class MemberLeaveState(
     val phase: MemberLeavePhase = MemberLeavePhase.IDLE,
     val notice: String = "",
     val blockers: List<MemberLeaveBlocker> = emptyList(),
     val result: MemberLeft? = null,
+    val confirmedHousehold: String? = result?.household,
 )
-
-/** Persists only the household from a validated receipt; the retry never calls the host. */
-class MemberLocalDeletionJournal(directory: File, environment: MemberEnvironment, private val cipher: EnvelopeCipher) {
-    private val scope = MemberPrivateNodeCodec.scope(environment, "")
-    private val file = File(directory, "$scope.pending")
-    private val authenticatedData = "atarasy.android-local-deletion.1\n$scope".toByteArray()
-
-    fun load(): String? {
-        if (!file.exists()) return null
-        if (!file.isFile || file.length() !in 1..8192) throw MemberFailure.Storage
-        val household = cipher.open(file.readBytes(), authenticatedData)
-        if (household.size !in 1..2048) throw MemberFailure.Storage
-        return household.decodeToString(throwOnInvalidSequence = true)
-    }
-
-    fun save(household: String) {
-        val parent = file.parentFile ?: throw MemberFailure.Storage
-        if (!parent.isDirectory && !parent.mkdirs()) throw MemberFailure.Storage
-        val data = household.toByteArray()
-        if (data.size !in 1..2048) throw MemberFailure.Storage
-        val temporary = Files.createTempFile(parent.toPath(), ".$scope.", ".tmp")
-        try {
-            FileOutputStream(temporary.toFile()).use { it.write(cipher.seal(data, authenticatedData)); it.fd.sync() }
-            Files.move(temporary, file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-        } finally {
-            Files.deleteIfExists(temporary)
-        }
-    }
-
-    fun clear() { Files.deleteIfExists(file.toPath()) }
-}
 
 /**
  * §14.3. Loads what would block deletion, then signs and submits the deletion itself. The
@@ -60,121 +31,195 @@ class MemberLeaveFlow(
     private val passkeys: PasskeyAuthorizer,
     /** §14.3. The device's own journal, cleared when the account is deleted. */
     private val operations: MemberOperationStore? = null,
-    private val removeRecoveryMaterial: (String) -> Unit = {},
-    private val deletionJournal: MemberLocalDeletionJournal? = null,
+    private val forgetRecovery: (String) -> Unit = {},
+    private val cleanupJournal: MemberCleanupJournal? = null,
+    private val cleanupEnvironment: MemberEnvironment? = null,
+    private val confirmAfterRestart: Boolean = false,
 ) {
     var state = MemberLeaveState(); private set
     private var session: MemberSessionInfo? = null
-    private var pendingHousehold: String? = null
-
-    init {
-        try {
-            pendingHousehold = deletionJournal?.load()
-            if (pendingHousehold != null) state = pendingState()
-        } catch (_: Exception) {
-            state = pendingState()
-        }
-    }
+    private var pendingCleanupInMemory: String? = null
+    private val lifecycleMutex = Mutex()
+    private val confirmationJournal = cleanupJournal as? MemberLeaveConfirmationJournal
 
     fun setSession(value: MemberSessionInfo?) {
-        if (state.phase == MemberLeavePhase.LOCAL_CLEANUP_PENDING) return
-        if (session != value && state.phase != MemberLeavePhase.SIGNING) state = MemberLeaveState()
         session = value
+        if (value == null) state = MemberLeaveState()
     }
-
-    fun canAuthenticate() = state.phase != MemberLeavePhase.LOCAL_CLEANUP_PENDING && state.phase != MemberLeavePhase.SIGNING
 
     /** Loads what would block deletion right now. Call when the deletion screen opens, and
      * again after a blocker is resolved elsewhere. */
-    suspend fun refreshStatus(): MemberLeaveState {
-        val current = session ?: return state
-        if (state.phase == MemberLeavePhase.SIGNING) return state
+    suspend fun refreshStatus(): MemberLeaveState = lifecycleMutex.withLock {
+        if (session == null) return@withLock state
+        if (confirmationJournal != null && !finishPendingCleanup()) return@withLock state
+        if (session == null) return@withLock state
         state = state.copy(phase = MemberLeavePhase.CHECKING_STATUS, notice = "", blockers = emptyList())
-        val refreshed = try {
+        state = try {
             val status = service.status()
             if (status.blockers.isEmpty()) state.copy(phase = MemberLeavePhase.READY)
             else state.copy(phase = MemberLeavePhase.BLOCKED, blockers = status.blockers)
         } catch (_: Exception) {
             state.copy(phase = MemberLeavePhase.FAILED, notice = "Account status could not be checked. Try again.")
         }
-        if (session == current && state.phase == MemberLeavePhase.CHECKING_STATUS) state = refreshed
-        return state
+        state
     }
 
-    /** Starts local cleanup only after a validated host receipt. */
-    suspend fun deleteAccount(): MemberLeaveState {
-        val current = session ?: return state
-        if (state.phase != MemberLeavePhase.READY) return state
+    /**
+     * Prepares a fresh review, signs it with the passkey, and submits it. On success this
+     * clears the saved session and local member state the way sign-out does:
+     * `MemberLeaveService.submit` has validated the receipt and attempted to clear the matching
+     * saved session. The flow then removes the remaining protected data for that household.
+     *
+     * No refresh teardown is issued first: the server deletes the household's push
+     * subscription with the account, and switching it off before deleting would leave it off
+     * if the deletion were then cancelled or refused. A blocker that appeared since the last
+     * status check returns the flow to `BLOCKED` instead of failing outright.
+     */
+    suspend fun deleteAccount(): MemberLeaveState = lifecycleMutex.withLock {
+        if (session == null || state.phase != MemberLeavePhase.READY) return@withLock state
         state = state.copy(phase = MemberLeavePhase.SIGNING, notice = "")
-        try {
-            val prepared = service.prepare()
-            if (session != current || prepared.household != current.household) throw MemberFailure.ScopeMismatch
+        var submitted = false
+        var confirmation: MemberLeaveConfirmation? = null
+        state = try {
+            if (confirmAfterRestart && !finishPendingCleanup()) throw MemberFailure.CleanupPending
+            if (session == null) return@withLock state
+            val capability = if (confirmAfterRestart) MemberLeaveWire.newCapability() else null
+            val prepared = service.prepare(capability?.let(Canonical::challenge))
             val response = authenticate(prepared.publicKeyJson)
-            withContext(NonCancellable) {
-                val result = try { service.submit(prepared, response) }
-                catch (failure: MemberLeaveLocalSessionException) { failure.receipt }
-                session = null
-                pendingHousehold = result.household
-                state = pendingState(result)
-                clearDeletedAccount(result.household)
+            if (capability != null) {
+                val journal = confirmationJournal ?: throw MemberFailure.Storage
+                val environment = cleanupEnvironment ?: throw MemberFailure.Storage
+                val record = MemberLeaveConfirmation(prepared.household, prepared.credentialId, prepared.id, capability)
+                journal.saveLeaveConfirmation(environment, record)
+                confirmation = record
             }
+            submitted = true
+            val result = try { service.submit(prepared, response) }
+            catch (failure: MemberLeaveLocalCleanupException) {
+                failure.confirmed
+            }
+            // Finish device cleanup once the host has confirmed deletion.
+            val localCleanup = withContext(NonCancellable) {
+                pendingCleanupInMemory = result.household
+                persistConfirmedScope(result.household)
+                eraseLocalAccount(result.household).also {
+                    if (it) pendingCleanupInMemory = null
+                }
+            }
+            session = null
+            MemberLeaveState(
+                MemberLeavePhase.DONE,
+                if (localCleanup) "The host deleted your account. This device is signed out."
+                else "The host deleted your account. Some saved data on this device could not be removed.",
+                emptyList(),
+                result,
+            )
         } catch (failure: MemberLeaveBlockedException) {
-            state = state.copy(phase = MemberLeavePhase.BLOCKED, blockers = failure.blockers, notice = "Something is still in progress, so your account was not deleted. Finish the items below, then try again.")
-        } catch (failure: CancellationException) {
-            if (state.phase == MemberLeavePhase.SIGNING) {
-                state = state.copy(phase = MemberLeavePhase.READY, notice = "Passkey confirmation was cancelled. Your account was not deleted.")
+            val environment = cleanupEnvironment
+            val record = confirmation
+            if (environment != null && record != null) {
+                runCatching { confirmationJournal?.forgetLeaveConfirmation(environment, record.preparation) }
             }
+            state.copy(phase = MemberLeavePhase.BLOCKED, blockers = failure.blockers, notice = "Something is still in progress, so your account was not deleted. Finish the items below, then try again.")
+        } catch (failure: CancellationException) {
+            if (submitted) state.copy(phase = MemberLeavePhase.FAILED, notice = "Account deletion was interrupted. Check the account status before trying again.")
+            else state.copy(phase = MemberLeavePhase.READY, notice = "Passkey confirmation was cancelled. Your account was not deleted.")
         } catch (_: Exception) {
-            state = state.copy(phase = MemberLeavePhase.FAILED, notice = "The deletion result is unconfirmed. Do not repeat this request. Refresh account status before trying again.")
-        }
-        return state
-    }
-
-    suspend fun retryLocalAccountDeletion(): MemberLeaveState = withContext(NonCancellable) {
-        if (state.phase != MemberLeavePhase.LOCAL_CLEANUP_PENDING) return@withContext state
-        try {
-            val household = pendingHousehold ?: deletionJournal?.load()
-            if (household != null) clearDeletedAccount(household)
-            else state = MemberLeaveState()
-        } catch (_: Exception) {
-            state = pendingState(state.result)
+            val notice = if (submitted) "The deletion result is unconfirmed. Refresh account status before trying again."
+                else "Account deletion was not submitted. Refresh account status and try again."
+            state.copy(phase = MemberLeavePhase.FAILED, notice = notice)
         }
         state
     }
 
-    private fun pendingState(receipt: MemberLeft? = null) = MemberLeaveState(
-        MemberLeavePhase.LOCAL_CLEANUP_PENDING,
-        "Your host confirmed the deletion. Cleanup on this device is pending.",
-        result = receipt,
-    )
+    suspend fun retryPendingCleanup(): Boolean = lifecycleMutex.withLock { finishPendingCleanup() }
 
-    private suspend fun clearDeletedAccount(household: String) {
-        if (clearingLocalData) return
-        clearingLocalData = true
-        try {
-            val steps = listOf<suspend () -> Unit>(
-                { deletionJournal?.save(household) },
-                { sessions.removeDeletedSession(household) },
-                { privateNode.removeAccountKey(household) },
-                { operations?.removeAll(household) },
-                { removeRecoveryMaterial(household) },
-            )
-            var failed = false
-            for (step in steps) {
-                try { step() } catch (_: Exception) { failed = true }
+    suspend fun authenticateIfClean(action: suspend () -> MemberAuthenticationResult): MemberAuthenticationResult = lifecycleMutex.withLock {
+        if (finishPendingCleanup()) action()
+        else MemberAuthenticationResult.Failed(MemberFailure.CleanupPending)
+    }
+
+    private suspend fun finishPendingCleanup(): Boolean {
+        val confirmed = pendingCleanupInMemory
+        val persisted = runCatching {
+            if (cleanupJournal != null && cleanupEnvironment != null) cleanupJournal.pendingCleanup(cleanupEnvironment) else null
+        }
+        val stored = persisted.getOrNull()
+        for (household in listOfNotNull(stored, confirmed).distinct()) {
+            if (household == confirmed && stored != confirmed) persistConfirmedScope(household)
+            if (!eraseLocalAccount(household)) return false
+            if (pendingCleanupInMemory == household) pendingCleanupInMemory = null
+        }
+        if (!persisted.isSuccess && confirmed == null) return false
+        val environment = cleanupEnvironment ?: return true
+        val records = try { confirmationJournal?.pendingLeaveConfirmations(environment).orEmpty() }
+        catch (_: MemberFailure.Storage) { return false }
+        val outcomes = coroutineScope {
+            records.map { record ->
+                async {
+                    val outcome = try { service.outcome(record) }
+                    catch (_: MemberFailure) { MemberLeaveOutcome.UNKNOWN }
+                    record to outcome
+                }
+            }.awaitAll()
+        }
+        val confirmedHouseholds = outcomes.filter { it.second == MemberLeaveOutcome.COMMITTED }
+            .map { it.first.household }.distinct()
+        return withContext(NonCancellable) {
+            for (household in confirmedHouseholds) {
+                pendingCleanupInMemory = household
+                persistConfirmedScope(household)
+                val complete = eraseLocalAccount(household)
+                if (complete) pendingCleanupInMemory = null
+                if (session?.household == household) {
+                    session = null
+                    state = MemberLeaveState(
+                        MemberLeavePhase.DONE,
+                        if (complete) "The host deleted your account. This device is signed out."
+                        else "The host deleted your account. Some saved data on this device could not be removed.",
+                        confirmedHousehold = household,
+                    )
+                }
+                if (!complete) return@withContext false
             }
-            if (!failed) {
-                try { deletionJournal?.clear() } catch (_: Exception) { failed = true }
+            try {
+                for ((record, outcome) in outcomes) {
+                    if (outcome == MemberLeaveOutcome.REFUSED) {
+                        confirmationJournal?.forgetLeaveConfirmation(environment, record.preparation)
+                    }
+                }
+            } catch (_: MemberFailure.Storage) {
+                return@withContext false
             }
-            if (!failed) {
-                pendingHousehold = null
-                state = state.copy(phase = MemberLeavePhase.DONE, notice = "Your host confirmed the deletion and this app cleared its local account data.")
-            }
-        } finally {
-            clearingLocalData = false
+            true
         }
     }
-    private var clearingLocalData = false
+
+    private fun persistConfirmedScope(household: String) {
+        if (cleanupJournal != null && cleanupEnvironment != null) {
+            try { cleanupJournal.recordCleanup(cleanupEnvironment, household) }
+            catch (_: Exception) { /* Continue cleanup and retain the in-memory scope. */ }
+        }
+    }
+
+    private suspend fun eraseLocalAccount(household: String): Boolean {
+        var complete = true
+        try { sessions.forgetSavedSession(household) } catch (_: Exception) { complete = false }
+        try { operations?.removeAll(household) } catch (_: Exception) { complete = false }
+        try { forgetRecovery(household) } catch (_: Exception) { complete = false }
+        try { privateNode.forget(household) } catch (_: Exception) { complete = false }
+        if (complete && cleanupJournal != null && cleanupEnvironment != null) {
+            try {
+                confirmationJournal?.let { journal ->
+                    journal.pendingLeaveConfirmations(cleanupEnvironment)
+                        .filter { it.household == household }
+                        .forEach { journal.forgetLeaveConfirmation(cleanupEnvironment, it.preparation) }
+                }
+                cleanupJournal.completeCleanup(cleanupEnvironment, household)
+            } catch (_: Exception) { complete = false }
+        }
+        return complete
+    }
 
     private suspend fun authenticate(publicKeyJson: String): String = when (val result = passkeys.authenticate(publicKeyJson)) {
         is PasskeyResult.Completed -> result.responseJson

@@ -18,7 +18,7 @@ interface MemberRecoveryMaterialVault {
     fun saveDeviceShare(scope: String, epoch: Long, share: MemberRecoveryShare)
     fun deviceShare(scope: String, epoch: Long): MemberRecoveryShare?
     fun removeRequesterKey(scope: String)
-    fun removeAccountMaterial(scope: String) { throw MemberFailure.Storage }
+    fun removeAll(scope: String)
 }
 
 class EncryptedFileRecoveryMaterialVault(private val directory: File, private val cipher: EnvelopeCipher) : MemberRecoveryMaterialVault {
@@ -45,14 +45,20 @@ class EncryptedFileRecoveryMaterialVault(private val directory: File, private va
     override fun removeRequesterKey(scope: String) = synchronized(lock) {
         validate(scope); val file = File(directory, name("requester", scope)); if (file.exists() && !file.delete()) throw MemberFailure.Storage
     }
-    override fun removeAccountMaterial(scope: String) = synchronized(lock) {
+    override fun removeAll(scope: String) = synchronized(lock) {
         validate(scope)
-        val names = "(?:(?:agreement|requester)\\.$scope|device\\.$scope\\.[1-9][0-9]*)\\.recovery"
-        val owned = Regex("(?:$names|\\.$names\\.-?[0-9]+\\.tmp)")
-        val files = directory.listFiles { owned.matches(it.name) } ?: throw MemberFailure.Storage
-        var failed = false
-        for (file in files) if (!file.delete() && file.exists()) failed = true
-        if (failed) throw MemberFailure.Storage
+        val agreement = name("agreement", scope)
+        val requester = name("requester", scope)
+        val devices = "device.$scope."
+        val files = directory.listFiles { file ->
+            file.name == agreement || file.name == requester ||
+                (file.name.startsWith(devices) && file.extension == "recovery")
+        } ?: throw MemberFailure.Storage
+        var complete = true
+        for (file in files) {
+            if (!file.delete() && file.exists()) complete = false
+        }
+        if (!complete) throw MemberFailure.Storage
     }
     private fun pair(kind: String, scope: String, create: Boolean): MemberRecoveryKeyPair? = synchronized(lock) {
         validate(scope); val filename = name(kind, scope); val existing = read(filename)

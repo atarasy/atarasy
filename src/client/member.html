@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="atarasy-environment" content="__MEMBER_ENVIRONMENT__">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<title>Atarasy</title>
+<style>
+  :root { color-scheme: light dark; --paper: #fbfaf7; --ink: #1a1a1a; --line: #d8d4cc; }
+  @media (prefers-color-scheme: dark) { :root { --paper: #17171a; --ink: #ece9e2; --line: #3a3a40; } }
+  html { background: var(--paper); color: var(--ink); }
+  body { margin: 0 auto; max-width: 42rem; padding: 1.5rem 1rem 4rem; font: 16px/1.5 -apple-system, "Helvetica Neue", Helvetica, Arial, sans-serif; }
+  h1 { font-size: 1.25rem; font-weight: 600; }
+  h2 { font-size: 1rem; font-weight: 600; margin: 0; }
+  button, input { font: inherit; color: inherit; background: transparent; border: 1px solid currentColor; border-radius: 6px; padding: .45rem .75rem; }
+  button, summary { cursor: pointer; }
+  button:disabled { opacity: .55; }
+  details, input { margin-top: .75rem; }
+  form, .actions { display: flex; align-items: end; flex-wrap: wrap; gap: .65rem; }
+  label { display: flex; flex-direction: column; max-width: 100%; }
+  .offers { list-style: none; padding: 0; }
+  .offers li { border: 1px solid var(--line); border-radius: 6px; margin: .75rem 0; padding: 1rem; }
+  .offers p { margin: .35rem 0 0; }
+  .decision { display: block; }
+  .decision fieldset { border: 1px solid var(--line); margin: 1rem 0; min-inline-size: 0; }
+  .decision label { display: inline-flex; flex-direction: row; align-items: baseline; gap: .25rem; margin-inline-end: .75rem; }
+  .decision button + button { margin-inline-start: .6rem; }
+</style>
+</head>
+<body>
+<main><p role="status">Loading.</p></main>
+<script type="module" src="/member-web/app.js"></script>
+</body>
+</html>

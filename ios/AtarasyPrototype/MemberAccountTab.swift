@@ -25,7 +25,7 @@ struct MemberAccountTab: View {
             Section("Your data") {
                 if !account.privateNodeNotice.isEmpty { Text(verbatim: account.privateNodeNotice).font(.footnote).foregroundStyle(.secondary).accessibilityIdentifier("privateNodeStatus") }
                 if let recovery = account.recovery { NavigationLink { MemberRecoveryView(model: recovery, recoveryRequired: account.privateNodeState == .recoveryRequired) } label: { Label("Recovery", systemImage: "key.horizontal") } }
-                if let hostMove = account.hostMove { NavigationLink { MemberHostMoveView(model: hostMove) } label: { Label("Move to another host", systemImage: "arrow.right.doc.on.clipboard") }.disabled(account.privateNodeState != .ready) }
+                if let hostMove = account.hostMove { NavigationLink { MemberHostMoveView(model: hostMove) } label: { Label("Move to another host", systemImage: "arrow.right.doc.on.clipboard") }.disabled(account.privateNodeState != .ready && !hostMove.canResume) }
             }
             if !account.refreshNotice.isEmpty { Section("Notifications") { Text(verbatim: account.refreshNotice).font(.footnote).accessibilityIdentifier("memberRefreshNotice") } }
             Section {

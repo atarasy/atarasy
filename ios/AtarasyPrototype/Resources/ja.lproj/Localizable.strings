@@ -201,6 +201,7 @@
 "Receipt: %@" = "受領記録: %@";
 "Recipient: %@" = "提供先: %@";
 "Record" = "記録";
+"Recoverer household reference" = "手助けする人のアカウント番号";
 "Recoverer: %@" = "手助けする人: %@";
 "Recovery" = "復旧";
 "Recovery has not been configured." = "復旧はまだ設定されていません。";
@@ -223,6 +224,8 @@
 "Result not known yet" = "結果はまだ分かりません";
 "Retire source host access" = "いまの保管先を閉じる";
 "Review" = "確認へ進む";
+"Review and approve recovery" = "確認して復旧を承認する";
+"Review and configure recovery" = "確認して復旧を設定する";
 "Review and sign" = "確認して署名";
 "Review and sign your limits" = "見守り設定を確認して署名";
 "Review by %@" = "%@ までに確認";
@@ -240,7 +243,6 @@
 "Sharing" = "情報の提供";
 "Shop terms" = "ショップの規約";
 "Show the settlement" = "精算を見る";
-"Setting up and approving recovery are temporarily unavailable." = "現在、復旧の設定と承認はできません。";
 "Sign in again from the Account tab." = "「アカウント」からもう一度サインインしてください。";
 "Sign in with passkey" = "パスキーでサインイン";
 "Sign out" = "サインアウト";
@@ -287,6 +289,7 @@
 "This account cannot be deleted yet" = "このアカウントはまだ削除できません";
 "This account's records open only on the device where you first signed in." = "このアカウントの記録は、最初にサインインした端末でだけ開けます。";
 "This box has settled." = "この箱は精算済みです。";
+"This build has no independently delivered recovery notice channel, so recovery configuration remains closed." = "このアプリには別経路の通知手段がないため、復旧は設定できません。";
 "This build is not connected to a member service." = "このアプリは会員サービスに接続されていません。";
 "This build is not connected to a member service. You can continue exploring the sample proposals." = "このアプリは会員サービスに接続されていません。サンプルのご提案は引き続き見られます。";
 "This cannot be undone. You will be asked to confirm with your passkey." = "元に戻せません。パスキーで本人確認をします。";
@@ -322,8 +325,6 @@
 "Waiting for your choice" = "選択を待っています";
 "Waiting for your choice." = "選択を待っています。";
 "Waiting for your passkey" = "パスキーを待っています";
-"Cleaning up this device" = "この端末のデータを消去しています";
-"Retry device cleanup" = "端末のデータ消去を再試行";
 "Waiting for your signature" = "署名待ち";
 "Went back at the swap." = "入れ替えのときに回収しました。";
 "What you have shared" = "提供している情報";
@@ -358,3 +359,14 @@
 "Your own agent for things that arrive to be tried. You pay only for what you keep, and nothing is bought without your signature." = "試しに届くものを、あなたの代わりに見きわめる窓口です。お支払いは手元に残したものだけで、署名なしに何かを買うことはありません。";
 "Your recovery" = "あなたの復旧";
 "Your recovery policy" = "復旧の設定";
+
+"Share this device’s helper fingerprint directly with the person you’re helping." = "この端末の支援用コードを、復旧を支援する相手に直接伝えてください。";
+
+"Helper fingerprint received directly" = "支援する人から直接受け取ったコード";
+
+"Share this device’s request fingerprint directly with your helper." = "この端末の申請用コードを、復旧を支援する人に直接伝えてください。";
+
+"Request fingerprint received directly" = "申請者から直接受け取ったコード";
+"Cancel pending move" = "保留中の移動を取り消す";
+"Cancel this recovery request with passkey" = "パスキーでこの復旧申請を取り消す";
+"Resume pending move" = "保留中の移動を再開する";

@@ -34,22 +34,41 @@ private final class MemoryRecoveryMaterials: MemberRecoveryMaterialVault, @unche
     func saveDeviceShare(_ share: MemberRecoveryShare, scope: String, epoch: Int64) throws { lock.withLock { shares[scope + "." + String(epoch)] = share } }
     func deviceShare(scope: String, epoch: Int64) throws -> MemberRecoveryShare? { lock.withLock { shares[scope + "." + String(epoch)] } }
     func removeRequesterKey(scope: String) throws { _ = lock.withLock { requester.removeValue(forKey: scope) } }
+    func removeAll(scope: String) throws {
+        lock.withLock {
+            agreement[scope] = nil
+            requester[scope] = nil
+            shares = shares.filter { !$0.key.hasPrefix(scope + ".") }
+        }
+    }
 }
 private actor CompletedRecoveryService: MemberRecoveryService {
     let request: MemberRecoveryRequest; let storedLog: MemberRecoveryLog
-    init(request: MemberRecoveryRequest) { self.request = request; storedLog = .init(profile: "atarasy.member-recovery-log.1", owner: request.owner, events: [.init(id: "99999999-9999-4999-8999-999999999999", owner: request.owner, recovery: request.id, recoverer: request.recoverer, state: "completed", occurredAt: 1_800_000_000_000, deliveredAt: 1_800_000_000_001, receipt: "delivered")]) }
+    let helperKey: String?
+    init(request: MemberRecoveryRequest, helperKey: String? = nil) { self.request = request; self.helperKey = helperKey; storedLog = .init(profile: "atarasy.member-recovery-log.1", owner: request.owner, events: [.init(id: "99999999-9999-4999-8999-999999999999", owner: request.owner, recovery: request.id, recoverer: request.recoverer, state: "completed", occurredAt: 1_800_000_000_000, deliveredAt: 1_800_000_000_001, receipt: "delivered")]) }
     func recoveryRequest(id: String) async throws -> MemberRecoveryRequest { guard id == request.id else { throw MemberFailure.unavailable }; return request }
     func recoveryRequests() async throws -> [MemberRecoveryRequest] { [request] }
+    func prepareRecoveryCancellation(_ request: MemberRecoveryRequest, session: MemberSessionInfo) async throws -> PreparedMemberRecoveryCancellation { throw MemberFailure.unavailable }
+    func cancelRecovery(_ prepared: PreparedMemberRecoveryCancellation, assertion: MemberPasskeyResponse) async throws -> MemberRecoveryRequest { throw MemberFailure.unavailable }
     func recoveryLog() async throws -> MemberRecoveryLog { storedLog }
     func recoveryKeyStatus() async throws -> MemberRecoveryKeyStatus { throw MemberFailure.unavailable }
-    func prepareRecoveryKey(_ key: String) async throws -> PreparedMemberRecoveryKey { throw MemberFailure.unavailable }
+    func prepareRecoveryKey(_ key: String, session: MemberSessionInfo) async throws -> PreparedMemberRecoveryKey { throw MemberFailure.unavailable }
     func registerRecoveryKey(_ prepared: PreparedMemberRecoveryKey, assertion: MemberPasskeyResponse) async throws -> MemberRecoveryKeyStatus { throw MemberFailure.unavailable }
-    func recoveryParticipant(_ household: String) async throws -> MemberRecoveryParticipantKey { throw MemberFailure.unavailable }
-    func recoveryConfiguration() async throws -> MemberRecoveryConfiguration { throw MemberFailure.unavailable }
-    func prepareRecoveryConfiguration(_ draft: MemberRecoveryConfigurationDraft, recovererKeyDigest: String) async throws -> PreparedMemberRecoveryConfiguration { throw MemberFailure.unavailable }
+    func recoveryParticipant(_ household: String, session: MemberSessionInfo) async throws -> MemberRecoveryParticipantKey {
+        guard let helperKey, household == request.recoverer else { throw MemberFailure.unavailable }
+        return .init(profile: "atarasy.member-recovery-participant.1", household: household,
+                     publicKey: helperKey, keyDigest: RecoveryWire.keyDigest(helperKey), updatedAt: request.updatedAt)
+    }
+    func recoveryConfiguration() async throws -> MemberRecoveryConfiguration {
+        guard let helperKey else { throw MemberFailure.unavailable }
+        return .init(profile: "atarasy.member-recovery-configuration.1", owner: request.owner, configured: true,
+                     recoverer: request.recoverer, recovererKeyDigest: RecoveryWire.keyDigest(helperKey), keyDigest: request.keyDigest,
+                     epoch: request.epoch, createdAt: request.createdAt, updatedAt: request.updatedAt)
+    }
+    func prepareRecoveryConfiguration(_ draft: MemberRecoveryConfigurationDraft, recovererKeyDigest: String, session: MemberSessionInfo) async throws -> PreparedMemberRecoveryConfiguration { throw MemberFailure.unavailable }
     func submitRecoveryConfiguration(_ prepared: PreparedMemberRecoveryConfiguration, assertion: MemberPasskeyResponse) async throws -> MemberRecoveryConfiguration { throw MemberFailure.unavailable }
-    func createRecoveryRequest(requesterPublicKey: String) async throws -> MemberRecoveryRequest { throw MemberFailure.unavailable }
-    func prepareRecoveryApproval(id: String, release: String) async throws -> PreparedMemberRecoveryApproval { throw MemberFailure.unavailable }
+    func createRecoveryRequest(requesterPublicKey: String, session: MemberSessionInfo) async throws -> MemberRecoveryRequest { throw MemberFailure.unavailable }
+    func prepareRecoveryApproval(id: String, release: String, session: MemberSessionInfo) async throws -> PreparedMemberRecoveryApproval { throw MemberFailure.unavailable }
     func approveRecovery(_ prepared: PreparedMemberRecoveryApproval, assertion: MemberPasskeyResponse) async throws -> MemberRecoveryRequest { throw MemberFailure.unavailable }
 }
 @MainActor private final class NoRecoveryPasskeys: MemberPasskeyAuthorising {
@@ -143,28 +162,28 @@ final class PrivateStorageTests: XCTestCase {
         let move = try await source.prepareMove(to: targetEnvironment, session: session)
         XCTAssertEqual(move.source.map(\.id), move.target.map(\.id)); XCTAssertEqual(move.source.map(\.revision), move.target.map(\.revision)); XCTAssertNotEqual(move.target.first(where: { $0.id == id })?.envelope, original.envelope)
         XCTAssertThrowsError(try MemberPrivateNodeCrypto(key: move.key).open(original, environment: targetEnvironment, household: session.household))
-        let targetHost = MemoryPrivateNodeService(); await targetHost.importRecords(move.target)
+        let targetHost = MemoryPrivateNodeService()
+        await targetHost.importRecords(move.target.filter { $0.id != id })
         let targetKeys = MemoryOperationKeys(), target = MemberPrivateNode(environment: targetEnvironment, service: targetHost, vault: targetKeys)
-        try await target.installImportedKey(move, session: session)
+        let targetState = try await target.open(session: session)
+        XCTAssertEqual(targetState, .recoveryRequired)
+        do {
+            try await target.installRecoveredKey(move.key, session: session, expectedRecords: move.target)
+            XCTFail("An incomplete readback must not install the key")
+        } catch MemberFailure.scopeMismatch {}
+        XCTAssertEqual(targetKeys.count, 0)
+
+        await targetHost.importRecords(move.target)
+        try await target.installRecoveredKey(move.key, session: session, expectedRecords: move.target)
         let targetClear = try await target.read(id: id), sourceClear = try await source.read(id: id); XCTAssertEqual(targetClear, clear); XCTAssertEqual(sourceClear, clear)
         XCTAssertEqual(move.clearDigests[id], SHA256.hash(data: clear).map { String(format: "%02x", $0) }.joined())
-    }
-    func testIncompleteHostImportDoesNotInstallThePrivateNodeKey() async throws {
-        let sourceEnvironment = try MemberEnvironment(name: "source", origin: URL(string: "https://source.example")!)
-        let targetEnvironment = try MemberEnvironment(name: "target", origin: URL(string: "https://target.example")!)
-        let session = MemberSessionInfo(id: "move-session", household: "key:move-household", presenters: [], expiresAt: 1_900_000_000_000)
-        let source = MemberPrivateNode(environment: sourceEnvironment, service: MemoryPrivateNodeService(), vault: MemoryOperationKeys())
-        _ = try await source.open(session: session)
-        _ = try await source.write(expectedRevision: 0, clear: Data("a private record".utf8))
-        let move = try await source.prepareMove(to: targetEnvironment, session: session)
-
-        let targetHost = MemoryPrivateNodeService(), targetKeys = MemoryOperationKeys()
-        let target = MemberPrivateNode(environment: targetEnvironment, service: targetHost, vault: targetKeys)
-        await targetHost.importRecords(Array(move.target.dropLast()))
-        await XCTAssertThrowsErrorAsync { try await target.installImportedKey(move, session: session) }
-        XCTAssertEqual(targetKeys.count, 0)
-        let state = await target.state
-        XCTAssertEqual(state, .locked)
+        try await source.verifyMoveRecords(move.source, session: session)
+        try await target.verifyMoveRecords(move.target, session: session)
+        await targetHost.importRecords(move.target.filter { $0.id != id })
+        do {
+            try await target.verifyMoveRecords(move.target, session: session)
+            XCTFail("A target record missing after verification must block retirement")
+        } catch MemberFailure.scopeMismatch {}
     }
     func testActualValenceAESRecordDecryptsWithTheNativeProfile() throws {
         let url = try XCTUnwrap(Bundle.module.url(forResource: "member-private-node-runtime", withExtension: "json", subdirectory: "Fixtures")), data = try Data(contentsOf: url)
@@ -200,16 +219,43 @@ final class PrivateStorageTests: XCTestCase {
         let changed = MemberRecoveryPacketContext(purpose: context.purpose, owner: context.owner, recoverer: context.recoverer, reference: "other", epoch: context.epoch)
         XCTAssertThrowsError(try MemberRecoveryPackets.open(packet, recipient: recipient, context: changed))
     }
+    @MainActor func testApprovalRejectsAMistypedFingerprintBeforeOpeningTheShare() async throws {
+        let environment = try MemberEnvironment(name: "test", origin: URL(string: "https://unit.example")!)
+        let helper = MemberSessionInfo(id: "session", household: "key:helper", presenters: [], expiresAt: 1_900_000_000_000)
+        let request = MemberRecoveryRequest(
+            profile: "atarasy.member-recovery-request.1", id: "88888888-8888-4888-8888-888888888888",
+            owner: "key:owner", recoverer: helper.household, epoch: 1, requesterPublicKey: MemberRecoveryKeyPair().publicKey,
+            state: "pending", createdAt: 1_800_000_000_000, updatedAt: 1_800_000_000_001,
+            recovererPacket: "unused-packet", release: nil, hostShare: nil, keyDigest: nil
+        )
+        let node = MemberPrivateNode(environment: environment, service: MemoryPrivateNodeService(), vault: MemoryOperationKeys())
+        let flow = MemberRecoveryFlow(environment: environment, service: CompletedRecoveryService(request: request), privateNode: node, passkeys: NoRecoveryPasskeys(), vault: MemoryRecoveryMaterials(), noticeChannel: nil)
+
+        flow.setSession(helper)
+        await flow.approve(request, fingerprint: "mistyped")
+        XCTAssertEqual(flow.notice, L("The recovery fingerprint does not match. No share was sent."))
+    }
     @MainActor func testCompletedRecoveryFlowReconstructsVerifiesAndInstallsTheKeyOnAReplacementDevice() async throws {
         let environment = try MemberEnvironment(name: "test", origin: URL(string: "https://unit.example")!), session = MemberSessionInfo(id: "session", household: "key:recovery-owner", presenters: [], expiresAt: 1_900_000_000_000), host = MemoryPrivateNodeService(), originalKeys = MemoryOperationKeys(), original = MemberPrivateNode(environment: environment, service: host, vault: originalKeys)
         let originalState = try await original.open(session: session); XCTAssertEqual(originalState, .ready); let key = try await original.recoveryKey(session: session)
         let replacementKeys = MemoryOperationKeys(), replacement = MemberPrivateNode(environment: environment, service: host, vault: replacementKeys), replacementState = try await replacement.open(session: session); XCTAssertEqual(replacementState, .recoveryRequired)
         let shares = try MemberRecoveryShares.split(key: key), recoverer = try XCTUnwrap(shares.first { $0.participant == .recoverer }), hostShare = try XCTUnwrap(shares.first { $0.participant == .host }), materials = MemoryRecoveryMaterials()
         let scope = SHA256.hash(data: MemberRecoveryCodec.canonical(["atarasy.private-node-scope.1", environment.name, environment.origin.absoluteString, session.household])).map { String(format: "%02x", $0) }.joined(), requester = try XCTUnwrap(materials.requesterKey(scope: scope, create: true)), id = "88888888-8888-4888-8888-888888888888", recovererID = "key:recovery-helper"
-        let context = MemberRecoveryPacketContext(purpose: "requester-release", owner: session.household, recoverer: recovererID, reference: id, epoch: 1), release = try MemberRecoveryPackets.seal(recoverer.bytes, recipientPublicKey: requester.publicKey, context: context)
+        let helper = MemberRecoveryKeyPair(), otherHelper = MemberRecoveryKeyPair()
+        let context = MemberRecoveryPacketContext(purpose: "requester-release", owner: session.household, recoverer: recovererID, reference: id, epoch: 1)
+        let release = try MemberRecoveryPackets.sealRelease(recoverer, helper: helper, requester: requester.publicKey, context: context)
+        XCTAssertThrowsError(try MemberRecoveryPackets.openRelease(release, requester: requester, helper: otherHelper.publicKey, context: context))
+        let legacy = try MemberRecoveryPackets.seal(recoverer.bytes, recipientPublicKey: requester.publicKey, context: context)
+        XCTAssertThrowsError(try MemberRecoveryPackets.openRelease(legacy, requester: requester, helper: helper.publicKey, context: context))
         let request = MemberRecoveryRequest(profile: "atarasy.member-recovery-request.1", id: id, owner: session.household, recoverer: recovererID, epoch: 1, requesterPublicKey: requester.publicKey, state: "completed", createdAt: 1_800_000_000_000, updatedAt: 1_800_000_000_001, recovererPacket: nil, release: release, hostShare: MemberRecoveryCodec.b64(hostShare.bytes), keyDigest: try MemberRecoveryShares.digest(key))
-        let service = CompletedRecoveryService(request: request), flow = MemberRecoveryFlow(environment: environment, service: service, privateNode: replacement, passkeys: NoRecoveryPasskeys(), vault: materials)
-        flow.setSession(session); await flow.finish(request)
+        let helperDigest = RecoveryWire.keyDigest(helper.publicKey)
+        let service = CompletedRecoveryService(request: request, helperKey: helper.publicKey), flow = MemberRecoveryFlow(environment: environment, service: service, privateNode: replacement, passkeys: NoRecoveryPasskeys(), vault: materials, noticeChannel: nil)
+        flow.setSession(session)
+        await flow.finish(request, fingerprint: "mistyped")
+        let refusedState = await replacement.state
+        XCTAssertEqual(refusedState, .recoveryRequired)
+        XCTAssertEqual(replacementKeys.count, 0)
+        await flow.finish(request, fingerprint: helperDigest)
         let state = await replacement.state; XCTAssertEqual(state, .ready); XCTAssertEqual(replacementKeys.count, 1); XCTAssertNil(try materials.requesterKey(scope: scope, create: false)); XCTAssertTrue(flow.notice.contains("Recovery is complete"))
     }
     func testRemoveAllClearsOneHouseholdsJournalAndItsKeyAndLeavesAnother() throws {
@@ -217,11 +263,6 @@ final class PrivateStorageTests: XCTestCase {
         let store = try ProtectedFileMemberOperationStore(directory: dir, environment: env, vault: keys)
         let mine = handle(environment: env, household: "key:mine", id: "22222222-2222-4222-8222-222222222222")
         let theirs = handle(environment: env, household: "key:theirs", id: "33333333-3333-4333-8333-333333333333")
-        let pastStore = try FileMemberOperationStore(directory: dir)
-        let otherHost = try MemberEnvironment(name: "test", origin: XCTUnwrap(URL(string: "https://other.example")))
-        let pastMine = handle(environment: env, household: "key:mine", id: "44444444-4444-4444-8444-444444444444")
-        let pastOtherHost = handle(environment: otherHost, household: "key:mine", id: "55555555-5555-4555-8555-555555555555")
-        try pastStore.save(pastMine); try pastStore.save(pastOtherHost)
         try store.save(mine); try store.save(theirs)
         XCTAssertEqual(keys.count, 2)
 
@@ -229,8 +270,6 @@ final class PrivateStorageTests: XCTestCase {
 
         XCTAssertNil(try store.load(id: mine.id))
         XCTAssertEqual(try store.load(id: theirs.id)?.household, "key:theirs")
-        XCTAssertNil(try pastStore.load(id: pastMine.id))
-        XCTAssertEqual(try pastStore.load(id: pastOtherHost.id)?.origin, otherHost.origin)
         // The key that decrypted the deleted journal is gone with it.
         XCTAssertEqual(keys.count, 1)
         // Removing again changes nothing, and the other household is untouched.

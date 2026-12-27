@@ -29,4 +29,24 @@ class MemberRecoveryCryptoTest {
         assertThrows(MemberFailure.Storage::class.java) { MemberRecoveryPackets.restoreKeyPair(recipient.privateKeyPkcs8, MemberRecoveryPackets.generateKeyPair().publicKey) }
         assertEquals(32, MemberPrivateNodeCodec.data(MemberRecoveryPackets.keyDigest(recipient.publicKey)).size)
     }
+
+    @Test fun `released shares authenticate the independently confirmed helper`() {
+        val helper = MemberRecoveryPackets.generateKeyPair()
+        val requester = MemberRecoveryPackets.generateKeyPair()
+        val otherHelper = MemberRecoveryPackets.generateKeyPair()
+        val share = MemberRecoveryShare(MemberRecoveryParticipant.RECOVERER, ByteArray(64) { it.toByte() })
+        val context = MemberRecoveryPacketContext("requester-release", "owner", "recoverer", "request", 1)
+        val release = MemberRecoveryPackets.sealRelease(share, helper, requester.publicKey, context)
+        assertEquals(share, MemberRecoveryPackets.openRelease(release, requester, helper.publicKey, context))
+        assertThrows(MemberFailure.Storage::class.java) {
+            MemberRecoveryPackets.openRelease(release, requester, otherHelper.publicKey, context)
+        }
+        assertThrows(MemberFailure.Storage::class.java) {
+            MemberRecoveryPackets.openRelease(release, requester, helper.publicKey, context.copy(reference = "second-request"))
+        }
+        val legacy = MemberRecoveryPackets.seal(share.bytes, requester.publicKey, context)
+        assertThrows(MemberFailure.Storage::class.java) {
+            MemberRecoveryPackets.openRelease(legacy, requester, helper.publicKey, context)
+        }
+    }
 }

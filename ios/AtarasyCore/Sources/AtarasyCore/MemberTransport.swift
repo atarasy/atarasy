@@ -16,6 +16,17 @@ public struct MemberEnvironment: Sendable, Equatable {
         guard let canonical = c.url else { throw MemberFailure.invalidInput }
         self.name = name; self.origin = canonical
     }
+
+    public func fencedMoveTarget(name: String, origin targetOrigin: URL, enabled: Bool) throws -> MemberEnvironment {
+        guard enabled else { throw MemberFailure.unavailable }
+        let target = try MemberEnvironment(name: name, origin: targetOrigin)
+        guard let sourceHost = origin.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+              let targetHost = target.origin.host?.lowercased(), targetHost != sourceHost,
+              targetHost != "api-dev.vox.delivery", !targetHost.hasSuffix("."),
+              target.origin.port.map({ (1...65535).contains($0) }) ?? true,
+              target.origin.absoluteString == targetOrigin.absoluteString else { throw MemberFailure.scopeMismatch }
+        return target
+    }
 }
 public struct MemberHTTPReply: Sendable {
     public let url: URL; public let status: Int; public let contentType: String?; public let cacheControl: String?; public let data: Data
