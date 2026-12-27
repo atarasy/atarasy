@@ -5,13 +5,18 @@
   "description": "The reference hub: what a member opens to decide on an offer.",
   "license": "MIT",
   "type": "module",
+  "packageManager": "bun@1.4.5",
+  "engines": {
+    "bun": ">=1.4.5"
+  },
   "scripts": {
     "test": "bun test",
-    "typecheck": "bunx tsc --noEmit",
+    "typecheck": "tsc --noEmit",
     "start": "bun run src/server.ts"
   },
+  "overrides": { "ws": "^8.23.0" },
   "devDependencies": {
-    "@happy-dom/global-registrator": "^20.14.5",
+    "@happy-dom/global-registrator": "^21.0.4",
     "@types/bun": "^1.4.1",
     "typescript": "^7.0.2"
   }

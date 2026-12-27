@@ -94,6 +94,9 @@
     <string name="account_sharing">情報の提供</string>
     <string name="account_your_data">データ</string>
     <string name="account_sign_out">サインアウト</string>
+    <string name="account_logout_pending">サインアウト中…</string>
+    <string name="account_logout_remote_unconfirmed">画面からサインアウトしました。ホストでセッションが終了したか確認できませんでした。</string>
+    <string name="account_logout_storage_unconfirmed">画面からサインアウトしました。保存したセッションの削除を確認できませんでした。</string>
     <string name="account_delete_account">アカウントを削除</string>
     <string name="account_about_this_account">このアカウントについて</string>
     <string name="account_reference_label">アカウント番号（サポート用）</string>
@@ -226,4 +229,11 @@
     <string name="leave_blocker_recovery_request_pending">この世帯に関わる復旧の依頼が未処理です。</string>
     <string name="leave_blocker_permission_request_pending">この世帯に関わる情報提供の依頼が未処理です。</string>
     <string name="leave_blocker_default">処理中のものがあります。</string>
+    <string name="account_release_origin_unavailable">会員向けの接続先が設定されていないため、このリリースではサインインできません。</string>
+    <string name="recovery_fingerprint_mismatch">復旧用の確認コードが一致しません。復旧データは送信されていません。</string>
+    <string name="recovery_share_helper_fingerprint">この端末の支援用コードを、復旧を支援する相手に直接伝えてください。</string>
+    <string name="recovery_enter_helper_fingerprint">支援する人から直接受け取ったコード</string>
+    <string name="recovery_share_request_fingerprint">この端末の申請用コードを、復旧を支援する人に直接伝えてください。</string>
+    <string name="recovery_enter_request_fingerprint">申請者から直接受け取ったコード</string>
+    <string name="account_pending_cleanup">退会したアカウントの保存データが端末に残っています。サインインする前にもう一度実行してください。</string>
 </resources>

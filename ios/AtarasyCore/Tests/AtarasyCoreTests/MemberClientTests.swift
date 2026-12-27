@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import XCTest
 @testable import AtarasyCore
 
@@ -43,6 +44,17 @@ private actor MemberScript: MemberHTTPTransport {
     private let token = "amr1_" + String(repeating: "A", count: 43)
     private var env: MemberEnvironment { try! MemberEnvironment(name: "test", origin: URL(string: "https://unit.example")!) }
     private var info: MemberSessionInfo { MemberSessionInfo(id: "session", household: "own", presenters: ["presenter"], expiresAt: 5000) }
+    func testFencedMoveRequiresASeparateRelyingParty() throws {
+        let approved = URL(string: "https://target.example")!
+        XCTAssertThrowsError(try env.fencedMoveTarget(name: "target", origin: approved, enabled: false))
+        for unsafe in ["https://unit.example:8443", "https://api-dev.vox.delivery",
+                       "https://target.example.", "https://target.example:0", "https://target.example/"] {
+            XCTAssertThrowsError(try env.fencedMoveTarget(name: "target", origin: URL(string: unsafe)!, enabled: true))
+        }
+        let target = try env.fencedMoveTarget(name: "target", origin: approved, enabled: true)
+        XCTAssertEqual(target.origin, approved)
+        XCTAssertEqual(target.name, "target")
+    }
     private func data<T: Encodable>(_ value: T) throws -> Data { try JSONEncoder().encode(value) }
     private var flow: MemberCeremony { MemberCeremony(id: "00000000-0000-0000-0000-000000000000", expiresAt: 2000, publicKey: [:]) }
     private var assertion: MemberPasskeyResponse { .assertion(id: "YQ", clientDataJSON: "Yg", authenticatorData: "Yw", signature: "ZA", userHandle: "ZQ") }
@@ -108,7 +120,8 @@ private actor MemberScript: MemberHTTPTransport {
             let client = MemberClient(environment: env, transport: script, vault: v, now: { 1000 }); _ = try await client.restore(household: "own")
             do { let result = try await client.logout(); if fails { XCTFail() }; if case .revoked = result {} else { XCTFail() } }
             catch { XCTAssertTrue(fails); XCTAssertEqual(error as? MemberFailure, .storage) }
-            let calls = await script.requests.count; XCTAssertEqual(calls, fails ? 1 : 2)
+            let requests = await script.requests
+            XCTAssertEqual(requests.map { $0.url?.path }, ["/auth/session", "/auth/logout"])
         }
     }
     func testReadSuspendedAcrossLogoutCannotReturnOldAccountData() async throws {
@@ -181,17 +194,88 @@ private actor MemberScript: MemberHTTPTransport {
         let script = MemberScript([.init(status: 200, data: try fixtureData(root, "ownerSession")), .init(status: 200, data: try fixtureData(root, "configured")), .init(status: 201, data: try fixtureData(root, "created")), .init(status: 200, data: try fixtureData(root, "completed")), .init(status: 200, data: try fixtureData(root, "finalLog"))])
         let client = MemberClient(environment: env, transport: script, vault: try vault(owner), now: { 1_800_000_000_001 }); _ = try await client.restore(household: owner.household)
         let configuration = try await client.recoveryConfiguration(); XCTAssertTrue(configuration.configured); XCTAssertEqual(configuration.owner, owner.household)
-        let created = try await client.createRecoveryRequest(requesterPublicKey: requesterKey); XCTAssertEqual(created.state, "pending"); XCTAssertNil(created.hostShare); XCTAssertNil(created.release)
+        let stale = MemberSessionInfo(id: "superseded", household: owner.household, presenters: owner.presenters, expiresAt: owner.expiresAt)
+        do {
+            _ = try await client.prepareRecoveryKey(requesterKey, session: stale)
+            XCTFail("A stale recovery session must not prepare a key")
+        } catch {
+            XCTAssertEqual(error as? MemberFailure, .superseded)
+        }
+        do {
+            _ = try await client.createRecoveryRequest(requesterPublicKey: requesterKey, session: stale)
+            XCTFail("A stale recovery session must not dispatch")
+        } catch {
+            XCTAssertEqual(error as? MemberFailure, .superseded)
+        }
+        let before = await script.requests
+        XCTAssertEqual(before.map { $0.url?.path }, ["/auth/session", "/member/recovery/configuration"])
+        let created = try await client.createRecoveryRequest(requesterPublicKey: requesterKey, session: owner); XCTAssertEqual(created.state, "pending"); XCTAssertNil(created.hostShare); XCTAssertNil(created.release)
         let completed = try await client.recoveryRequest(id: created.id); XCTAssertEqual(completed.state, "completed"); XCTAssertNotNil(completed.hostShare); XCTAssertNotNil(completed.release); XCTAssertNil(completed.recovererPacket)
         let log = try await client.recoveryLog(); XCTAssertEqual(log.events.first?.state, "completed")
         let requests = await script.requests, createBody = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(requests[2].httpBody)) as? [String: Any])
         XCTAssertEqual(Set(createBody.keys), ["requesterPublicKey"]); XCTAssertFalse(String(decoding: requests[2].httpBody!, as: UTF8.self).contains(try XCTUnwrap(completed.hostShare)))
     }
+    func testRecoveryCancellationBindsReviewChallengeAndReturnedRequest() async throws {
+        let root = try recoveryFixture()
+        let owner = try fixtureSession(root, "ownerSession")
+        var approved = try XCTUnwrap(root["created"] as? [String: Any])
+        approved["state"] = "approved"
+        let request = try RecoveryWire.request(JSONSerialization.data(withJSONObject: approved), household: owner.household)
+        var cancelled = approved
+        cancelled["state"] = "cancelled"
+        let path = "/member/recovery/requests/" + request.id + "/cancel"
+        let signed = MemberRecoveryCodec.canonical([
+            "atarasy.member-recovery-cancel.1", owner.household, request.id, request.owner,
+            request.recoverer, String(request.epoch), "approved",
+        ])
+        let challenge = PasskeyBytes.encode(Data(SHA256.hash(data: signed)))
+        let fixtureOptions = (root["preparedConfiguration"] as! [String: Any])["publicKey"] as! [String: Any]
+        func review(_ challenge: String, _ request: [String: Any]) -> [String: Any] {
+            var options = fixtureOptions
+            options["challenge"] = challenge
+            return ["id": "11111111-1111-4111-8111-111111111111", "expiresAt": 1_800_000_060_000,
+                    "publicKey": options, "request": request]
+        }
+        var foreign = approved
+        foreign["id"] = "22222222-2222-4222-8222-222222222222"
+        let valid = review(challenge, approved)
+        let script = MemberScript([
+            .init(status: 200, data: try fixtureData(root, "ownerSession")),
+            .init(status: 200, data: try JSONSerialization.data(withJSONObject: review(PasskeyBytes.encode(Data(repeating: 1, count: 32)), approved))),
+            .init(status: 200, data: try JSONSerialization.data(withJSONObject: review(challenge, foreign))),
+            .init(status: 200, data: try JSONSerialization.data(withJSONObject: valid)),
+            .init(status: 200, data: try JSONSerialization.data(withJSONObject: cancelled)),
+        ])
+        let client = MemberClient(environment: env, transport: script, vault: try vault(owner), now: { 1_800_000_000_001 })
+        _ = try await client.restore(household: owner.household)
+        let stale = MemberSessionInfo(id: "superseded", household: owner.household, presenters: owner.presenters, expiresAt: owner.expiresAt)
+        do {
+            _ = try await client.prepareRecoveryCancellation(request, session: stale)
+            XCTFail("A stale session prepared a recovery cancellation")
+        } catch {
+            XCTAssertEqual(error as? MemberFailure, .superseded)
+        }
+        for _ in 0..<2 {
+            do {
+                _ = try await client.prepareRecoveryCancellation(request, session: owner)
+                XCTFail("A mismatched response prepared a recovery cancellation")
+            } catch {
+                XCTAssertEqual(error as? MemberFailure, .scopeMismatch)
+            }
+        }
+        let prepared = try await client.prepareRecoveryCancellation(request, session: owner)
+        let result = try await client.cancelRecovery(prepared, assertion: try fixtureAssertion(valid))
+        XCTAssertEqual(result.state, "cancelled")
+        XCTAssertEqual(result.id, request.id)
+        let requests = await script.requests
+        XCTAssertEqual(requests.map { $0.url?.path }, ["/auth/session", path + "/prepare", path + "/prepare", path + "/prepare", path])
+    }
+
     func testActualValenceRecoveryApprovalBindsDisplayedReleaseAndNeverReturnsTheHostShare() async throws {
         let root = try recoveryFixture(), recoverer = try fixtureSession(root, "recovererSession"), preparedObject = root["preparedApproval"] as! [String: Any], release = preparedObject["release"] as! String
         let script = MemberScript([.init(status: 200, data: try fixtureData(root, "recovererSession")), .init(status: 200, data: try fixtureData(root, "preparedApproval")), .init(status: 200, data: try fixtureData(root, "approved"))])
         let client = MemberClient(environment: env, transport: script, vault: try vault(recoverer), now: { 1_800_000_000_001 }); _ = try await client.restore(household: recoverer.household)
-        let requestID = ((preparedObject["request"] as! [String: Any])["id"] as! String), prepared = try await client.prepareRecoveryApproval(id: requestID, release: release)
+        let requestID = ((preparedObject["request"] as! [String: Any])["id"] as! String), prepared = try await client.prepareRecoveryApproval(id: requestID, release: release, session: recoverer)
         let approved = try await client.approveRecovery(prepared, assertion: try fixtureAssertion(preparedObject)); XCTAssertEqual(approved.state, "approved"); XCTAssertNil(approved.hostShare); XCTAssertNil(approved.keyDigest); XCTAssertNotNil(approved.recovererPacket)
         let requests = await script.requests, approvalBody = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(requests[2].httpBody)) as? [String: Any])
         XCTAssertEqual(Set(approvalBody.keys), ["preparation", "release", "assertion"]); XCTAssertEqual(approvalBody["release"] as? String, release); XCTAssertFalse(String(decoding: requests[2].httpBody!, as: UTF8.self).contains((root["configuration"] as! [String: Any])["hostShare"] as! String))
@@ -359,6 +443,47 @@ private actor MemberScript: MemberHTTPTransport {
         XCTAssertEqual(requests.map { $0.url!.path }, ["/auth/session", "/member/mandates/effective", "/member/mandates/changes", "/member/mandates/changes", "/member/mandates/changes/" + change.id + "/submit"])
         let body = try JSONSerialization.jsonObject(with: requests[4].httpBody!) as! [String: Any]
         XCTAssertEqual(Set(body.keys), ["assertion"])
+    }
+
+    func testMandateVersionsRespectProtocolBoundaryAndSignerBytes() async throws {
+        func version(_ number: Int64) -> MemberMandate {
+            let template = unsignedMandate()
+            return .init(id: template.id, household: template.household, ceilingOutOfNetwork: 0, ceilingDaily: nil,
+                         coolingSeconds: nil, coSigners: [], lapsesAt: template.lapsesAt, version: number)
+        }
+        func change(before: Int64, after: Int64, signed: [String]) -> MemberMandateChange {
+            .init(id: "11111111-1111-4111-8111-111111111111", before: version(before), mandate: version(after),
+                  requiredSigners: [mandateHousehold, "caf\u{00e9}"], signedBy: signed, state: "pending", createdAt: 1000, updatedAt: 1000)
+        }
+        let valid = change(before: Canonical.maximumInteger - 1, after: Canonical.maximumInteger, signed: ["caf\u{00e9}"])
+        let cases = [valid, change(before: Int64.max, after: 1, signed: []),
+                     change(before: Canonical.maximumInteger, after: Canonical.maximumInteger + 1, signed: []),
+                     change(before: 1, after: 2, signed: ["cafe\u{0301}"])]
+        let (client, _) = try mandateClient(cases.map { .init(status: 200, data: try data(["changes": [$0]])) })
+        _ = try await client.restore(household: mandateHousehold)
+        let accepted = try await client.mandateChanges()
+        XCTAssertEqual(accepted, [valid])
+        for _ in cases.dropFirst() {
+            do {
+                _ = try await client.mandateChanges()
+                XCTFail("Invalid mandate change was accepted")
+            } catch {}
+        }
+    }
+
+    func testRecoveryNumericFieldsUseProtocolIntegers() throws {
+        XCTAssertNil(RecoveryWire.safeInteger(NSNumber(value: true)))
+        XCTAssertNil(RecoveryWire.safeInteger(NSNumber(value: 1.25)))
+        XCTAssertNil(RecoveryWire.safeInteger(NSNumber(value: Canonical.maximumInteger + 1)))
+        XCTAssertEqual(RecoveryWire.safeInteger(NSNumber(value: Canonical.maximumInteger)), Canonical.maximumInteger)
+
+        let digest = PasskeyBytes.encode(Data(repeating: 1, count: 32))
+        func policy(epoch: Int64) -> MemberRecoveryConfiguration {
+            .init(profile: "atarasy.member-recovery-configuration.1", owner: "owner", configured: true,
+                  recoverer: "helper", recovererKeyDigest: digest, keyDigest: digest, epoch: epoch, createdAt: 1, updatedAt: 2)
+        }
+        try RecoveryWire.validate(policy(epoch: Canonical.maximumInteger), household: "owner")
+        XCTAssertThrowsError(try RecoveryWire.validate(policy(epoch: Canonical.maximumInteger + 1), household: "owner"))
     }
 
 }

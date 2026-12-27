@@ -23,6 +23,7 @@ sealed class MemberFailure(message: String) : Exception(message) {
     data object Superseded : MemberFailure("Member request superseded")
     data object Busy : MemberFailure("Member authentication already in progress")
     data object Storage : MemberFailure("Member storage unavailable")
+    data object CleanupPending : MemberFailure("Confirmed account cleanup is pending")
     /** The private node holds records this device's key cannot open (a decrypt/auth failure while
      * verifying against an existing key, or a bootstrap content mismatch), as opposed to a read
      * that merely failed. Mirrors iOS `MemberAccount.openPrivateNode`'s catch of `CryptoKitError`
@@ -83,6 +84,13 @@ object MemberSessionCodec {
     private fun JsonObject.string(key: String): String = getValue(key).jsonPrimitive.let { require(it.isString); it.content }
 }
 
+/** The client holds this session only while its in-memory access is active. */
+object TransientMemberSessionVault : MemberSessionVault {
+    override fun load(environment: MemberEnvironment, household: String): StoredMemberSession? = null
+    override fun save(environment: MemberEnvironment, session: StoredMemberSession) = Unit
+    override fun remove(environment: MemberEnvironment, household: String) = Unit
+}
+
 class MemberSessionClient(
     private val environment: MemberEnvironment,
     private val transport: MemberHttpTransport,
@@ -99,7 +107,27 @@ class MemberSessionClient(
     suspend fun removeRetiredLocalSession(expected: MemberSessionInfo) = mutex.withLock {
         val current = active ?: throw MemberFailure.Expired
         if (current.info != expected) throw MemberFailure.ScopeMismatch
-        remove(expected.household); generation++; active = null
+        generation++
+        active = null
+        remove(expected.household)
+    }
+
+    fun recordConfirmedDeletion(household: String) {
+        (vault as? MemberCleanupJournal)?.recordCleanup(environment, household)
+    }
+
+    suspend fun forgetSavedSession(household: String) = mutex.withLock {
+        if (active?.info?.household == household) {
+            generation++
+            active = null
+        }
+        remove(household)
+    }
+
+    private fun requireNoPendingCleanup() {
+        val pending = try { (vault as? MemberCleanupJournal)?.pendingCleanup(environment) }
+        catch (_: Exception) { throw MemberFailure.Storage }
+        if (pending != null) throw MemberFailure.CleanupPending
     }
 
     suspend fun activeInfo(): MemberSessionInfo = mutex.withLock {
@@ -112,6 +140,7 @@ class MemberSessionClient(
     }
 
     suspend fun enrollmentOptions(invitation: String): MemberCeremony {
+        requireNoPendingCleanup()
         val body = try { MemberAuthenticationWire.invitationBody(invitation) } catch (_: Exception) { throw MemberFailure.Malformed }
         val started = mutex.withLock { generation }
         val reply = send(MemberHttpRequest("/auth/enrollment/options", body = body))
@@ -120,6 +149,7 @@ class MemberSessionClient(
     }
 
     suspend fun loginOptions(): MemberCeremony {
+        requireNoPendingCleanup()
         val started = mutex.withLock { generation }
         val reply = send(MemberHttpRequest("/auth/login/options", body = "{}".toByteArray()))
         mutex.withLock { if (generation != started) throw MemberFailure.Superseded }
@@ -127,6 +157,7 @@ class MemberSessionClient(
     }
 
     suspend fun finishEnrollment(ceremony: MemberCeremony, responseJson: String) {
+        requireNoPendingCleanup()
         MemberAuthenticationWire.validate(ceremony, environment, registration = true, now = now())
         val body = MemberAuthenticationWire.verificationBody(ceremony, responseJson)
         val reply = try { send(MemberHttpRequest("/auth/enrollment/verify", body = body)) } catch (failure: MemberFailure.Http) { throw failure } catch (_: Exception) { throw MemberFailure.UncertainVerification }
@@ -135,6 +166,7 @@ class MemberSessionClient(
     }
 
     suspend fun finishLogin(ceremony: MemberCeremony, responseJson: String): MemberSessionInfo {
+        requireNoPendingCleanup()
         MemberAuthenticationWire.validate(ceremony, environment, registration = false, now = now())
         val body = MemberAuthenticationWire.verificationBody(ceremony, responseJson)
         val started = mutex.withLock {
@@ -165,6 +197,7 @@ class MemberSessionClient(
     }
 
     suspend fun restore(household: String): MemberSessionInfo? {
+        requireNoPendingCleanup()
         require(household.isNotEmpty() && household.length <= 512 && household.none { it.code < 0x20 || it.code == 0x7f })
         val started = mutex.withLock { generation++; active = null; generation }
         val saved = try { vault.load(environment, household) } catch (_: Exception) { throw MemberFailure.Storage } ?: return null
@@ -189,13 +222,32 @@ class MemberSessionClient(
         return info
     }
 
-    suspend fun logout(): Boolean {
-        val old = mutex.withLock {
-            generation++; val result = active ?: return false
-            active = null; remove(result.info.household); result
+    suspend fun logout(expected: MemberSessionInfo? = null): Boolean = logout(expected, activeOnly = false)
+
+    internal suspend fun endHostMoveSession(expected: MemberSessionInfo) {
+        logout(expected, activeOnly = true)
+    }
+
+    private suspend fun logout(expected: MemberSessionInfo?, activeOnly: Boolean): Boolean {
+        val (old, localRemoval) = mutex.withLock {
+            val current = active
+            if (activeOnly && current?.info != expected) return false
+            if (current != null && expected != null && current.info != expected) throw MemberFailure.Superseded
+            generation++
+            active = null
+            // ON_STOP may already have locked the in-memory session for this same account.
+            val result = current ?: expected?.let { info ->
+                val saved = try { vault.load(environment, info.household) } catch (_: Exception) { throw MemberFailure.Storage }
+                saved?.takeIf { it.info == info && validToken(it.token) }
+            } ?: return false
+            result to runCatching { remove(result.info.household) }
         }
-        val reply = try { send(MemberHttpRequest("/auth/logout", body = "{}".toByteArray(), token = old.token)) } catch (_: Exception) { throw MemberFailure.RemoteLogoutUnconfirmed }
-        if (reply.status != 204 || reply.body.isNotEmpty()) throw MemberFailure.RemoteLogoutUnconfirmed
+        val revoked = try {
+            val reply = send(MemberHttpRequest("/auth/logout", body = "{}".toByteArray(), token = old.token))
+            reply.status == 204 && reply.body.isEmpty()
+        } catch (_: MemberFailure) { false }
+        localRemoval.getOrThrow()
+        if (!revoked) throw MemberFailure.RemoteLogoutUnconfirmed
         return true
     }
 
@@ -203,9 +255,45 @@ class MemberSessionClient(
         return readWithSession(path, query).first
     }
 
-    suspend fun readWithSession(path: String, query: List<Pair<String, String>> = emptyList(), body: ByteArray? = null): Pair<MemberHttpResponse, MemberSessionInfo> {
+    internal suspend fun lookupHostMoveTerminal(move: String, body: ByteArray): MemberHttpResponse {
+        if (!MemberHostMoveWire.uuid(move)) throw MemberFailure.Malformed
+        return send(MemberHttpRequest("/member/host-move/$move/terminal", body = body))
+    }
+
+    internal suspend fun lookupLeaveConfirmation(body: ByteArray): MemberHttpResponse =
+        send(MemberHttpRequest("/member/account/leave/confirmation", body = body))
+
+    internal suspend fun submitLeave(prepared: PreparedMemberLeave, body: ByteArray): Pair<MemberHttpResponse, MemberSessionInfo> {
+        val (session, started) = mutex.withLock {
+            val current = active ?: throw MemberFailure.Expired
+            if (!valid(current.info)) throw MemberFailure.Expired
+            if (current.info.id != prepared.sessionId || current.info.household != prepared.household) throw MemberFailure.Superseded
+            current to generation
+        }
+        val reply = send(MemberHttpRequest("/member/account/leave/submit", body = body, token = session.token))
+        // A successful receipt belongs to the session that dispatched the deletion, even after a local lock.
+        if (reply.status == 200) return reply to session.info
+        mutex.withLock {
+            if (generation != started || active != session) throw MemberFailure.Superseded
+            if (reply.status == 401) {
+                generation++
+                active = null
+                remove(session.info.household)
+                throw MemberFailure.Http(401)
+            }
+        }
+        return reply to session.info
+    }
+
+    suspend fun readWithSession(
+        path: String,
+        query: List<Pair<String, String>> = emptyList(),
+        body: ByteArray? = null,
+        expected: MemberSessionInfo? = null,
+    ): Pair<MemberHttpResponse, MemberSessionInfo> {
         val snapshot = mutex.withLock { active to generation }
         val session = snapshot.first ?: throw MemberFailure.Expired
+        if (expected != null && session.info != expected) throw MemberFailure.Superseded
         if (!valid(session.info)) {
             mutex.withLock {
                 if (generation != snapshot.second || active != session) throw MemberFailure.Superseded

@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// §14.3. Apple Guideline 5.1.1(v): an app that creates accounts must let a member delete
 /// one in the app. `kind` is kept as the raw string the server sent: a blocker kind this
@@ -19,7 +20,29 @@ public struct PreparedMemberLeave: Sendable {
     public let origin: String
     public let rpID: String
     public let digest: String
+    let sessionID: String
 }
+public struct MemberLeaveConfirmation: Codable, Sendable {
+    let household: String
+    let credential: String
+    let preparation: String
+    let capability: String
+
+    static func freshCapability() throws -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = bytes.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, $0.count, $0.baseAddress!) }
+        guard status == errSecSuccess else { throw MemberFailure.storage }
+        return PasskeyBytes.encode(Data(bytes))
+    }
+
+    func validate() throws {
+        guard (1...2_048).contains(household.utf8.count),
+              (try? PasskeyBytes.decode(credential, maximum: 1024)) != nil,
+              UUID(uuidString: preparation)?.uuidString.lowercased() == preparation,
+              (try? PasskeyBytes.decode(capability, maximum: 32))?.count == 32 else { throw MemberFailure.storage }
+    }
+}
+public enum MemberLeaveOutcome: Equatable, Sendable { case unknown, committed, refused }
 public struct MemberLeft: Codable, Equatable, Sendable {
     public let profile: String
     public let household: String
@@ -56,6 +79,7 @@ public extension MemberExport {
 /// was refused.
 public enum MemberLeaveError: Error, Equatable, Sendable {
     case blocked([MemberLeaveBlocker])
+    case localCleanupIncomplete(MemberLeft)
 }
 
 private enum LeaveWire {
@@ -163,35 +187,71 @@ public extension MemberClient {
         throw MemberLeaveError.blocked(value.blockers)
     }
     func prepareLeave() async throws -> PreparedMemberLeave {
-        let (reply, info) = try await read("/member/account/leave/prepare", body: Data("{}".utf8))
+        try await prepareLeave(confirmationDigest: nil)
+    }
+    func prepareLeave(confirmationDigest: String?) async throws -> PreparedMemberLeave {
+        struct Input: Encodable { let confirmationDigest: String? }
+        let encoded = try JSONEncoder().encode(Input(confirmationDigest: confirmationDigest))
+        let (reply, info) = try await read("/member/account/leave/prepare", body: encoded)
         try throwIfLeaveBlocked(reply)
         guard reply.status == 200 else { throw MemberFailure.http(reply.status) }
-        let object = try LeaveWire.object(reply.data, keys: ["profile", "id", "household", "origin", "rpID", "expiresAt", "digest", "publicKey"])
-        guard object["profile"] as? String == "atarasy.member-leave.1", object["household"] as? String == info.household,
+        var keys: Set<String> = ["profile", "id", "household", "origin", "rpID", "expiresAt", "digest", "publicKey"]
+        if confirmationDigest != nil { keys.insert("confirmationDigest") }
+        let profile = confirmationDigest == nil ? "atarasy.member-leave.1" : "atarasy.member-leave.2"
+        let object = try LeaveWire.object(reply.data, keys: keys)
+        guard object["profile"] as? String == profile, object["household"] as? String == info.household,
               let id = object["id"] as? String, UUID(uuidString: id)?.uuidString.lowercased() == id,
               let origin = object["origin"] as? String, origin == environment.origin.absoluteString,
               let rpID = object["rpID"] as? String, rpID == environment.origin.host!,
               let digest = object["digest"] as? String, digest.range(of: "^[A-Za-z0-9_-]{43}\\z", options: .regularExpression) != nil,
-              LeaveWire.whole(object["expiresAt"]) != nil else { throw MemberFailure.malformed }
+              let expiresAt = LeaveWire.whole(object["expiresAt"]) else { throw MemberFailure.malformed }
+        if let confirmationDigest {
+            let fields: [Any] = [profile, id, info.household, origin, rpID, expiresAt, confirmationDigest]
+            let input = try JSONSerialization.data(withJSONObject: fields, options: [.withoutEscapingSlashes])
+            guard try Set(LeaveWire.topLevelValues(reply.data).keys) == keys,
+                  object["confirmationDigest"] as? String == confirmationDigest,
+                  Canonical.challenge(String(decoding: input, as: UTF8.self)) == digest else { throw MemberFailure.scopeMismatch }
+        }
         let ceremonyData = try JSONSerialization.data(withJSONObject: ["id": id, "expiresAt": object["expiresAt"] as Any, "publicKey": object["publicKey"] as Any])
         guard let ceremony = try? JSONDecoder().decode(MemberCeremony.self, from: ceremonyData) else { throw MemberFailure.malformed }
         guard ceremony.publicKey["challenge"] == .string(digest) else { throw MemberFailure.scopeMismatch }
         let options = try NativePasskeyOptions(ceremony: ceremony, environment: environment, kind: .leave, now: now())
         guard options.allowedCredentialIDs.count == 1 else { throw MemberFailure.scopeMismatch }
-        return .init(ceremony: ceremony, id: id, household: info.household, origin: origin, rpID: rpID, digest: digest)
+        return .init(ceremony: ceremony, id: id, household: info.household, origin: origin, rpID: rpID, digest: digest, sessionID: info.id)
     }
     func leave(_ prepared: PreparedMemberLeave, assertion: MemberPasskeyResponse) async throws -> MemberLeft {
         // `authorise(_:kind:)` already refused an expired ceremony before returning `assertion`,
         // matching how `retireHost` submits without a second expiry check.
         struct Input: Encodable { let preparation: String; let assertion: MemberPasskeyResponse }
-        let (reply, info) = try await read("/member/account/leave/submit", body: JSONEncoder().encode(Input(preparation: prepared.id, assertion: assertion)))
+        let (reply, info) = try await submitLeave(prepared, body: JSONEncoder().encode(Input(preparation: prepared.id, assertion: assertion)))
         // A blocker found after the signature was verified: the server spent the review and
         // deleted nothing, so this is a refusal to show, not an unconfirmed result.
         try throwIfLeaveBlocked(reply)
         let value = try decode(MemberLeft.self, reply, keys: ["profile", "household", "leftAt", "deleted"])
-        guard value.profile == "atarasy.member-left.1", value.household == prepared.household, value.household == info.household, value.leftAt >= 0, value.leftAt <= Canonical.maximumInteger else { throw MemberFailure.scopeMismatch }
-        try removeRetiredLocalSession(info)
+        guard value.profile == "atarasy.member-left.1", Data(value.household.utf8) == Data(prepared.household.utf8),
+              Data(value.household.utf8) == Data(info.household.utf8), ReviewValidation.safe(value.leftAt) else { throw MemberFailure.scopeMismatch }
+        // Record the validated receipt scope before doing local work that can fail.
+        var localProgress = true
+        do { try recordConfirmedDeletion(household: value.household) } catch { localProgress = false }
+        do { try discardSavedSession(household: info.household) } catch { localProgress = false }
+        guard localProgress else { throw MemberLeaveError.localCleanupIncomplete(value) }
         return value
+    }
+    func leaveOutcome(_ record: MemberLeaveConfirmation) async throws -> MemberLeaveOutcome {
+        try record.validate()
+        struct Lookup: Encodable { let preparation: String; let capability: String }
+        let body = try JSONEncoder().encode(Lookup(preparation: record.preparation, capability: record.capability))
+        let reply = try await send("/member/account/leave/confirmation", body: body)
+        if reply.status == 404 { return .unknown }
+        struct Outcome: Decodable { let profile: String }
+        let value = try decode(Outcome.self, reply, keys: ["profile"])
+        guard String(data: reply.data, encoding: .utf8) != nil,
+              try Set(LeaveWire.topLevelValues(reply.data).keys) == ["profile"] else { throw MemberFailure.malformed }
+        switch value.profile {
+        case "atarasy.member-leave-committed.1": return .committed
+        case "atarasy.member-leave-refused.1": return .refused
+        default: return .unknown
+        }
     }
     func exportAccount() async throws -> MemberExport {
         let (reply, info) = try await read("/member/account/export")

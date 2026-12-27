@@ -4,6 +4,10 @@
 <dict>
 	<key>AtarasyAPNSEnvironment</key>
 	<string>sandbox</string>
+	<key>AtarasyFencedHostMove</key>
+	<string>$(ATARASY_FENCED_HOST_MOVE)</string>
+	<key>AtarasyLeaveConfirmation</key>
+	<string>$(ATARASY_LEAVE_CONFIRMATION)</string>
 	<key>AtarasyMemberCurrency</key>
 	<string>JPY</string>
 	<key>AtarasyMemberEnvironment</key>

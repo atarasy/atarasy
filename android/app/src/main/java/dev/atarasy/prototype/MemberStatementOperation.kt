@@ -82,13 +82,12 @@ sealed interface MemberStatementOutcome {
 }
 
 object MemberStatementWire {
-    private val json = Json { ignoreUnknownKeys = false; isLenient = false }
     fun prepareBody(local: PreparedMemberStatement) = buildJsonObject {
         put("offer", JsonPrimitive(local.offer)); put("disputed", buildJsonArray { local.disputed.forEach { add(JsonPrimitive(it)) } })
     }.toString().toByteArray()
 
     fun prepared(bytes: ByteArray, environment: MemberEnvironment, local: PreparedMemberStatement, detail: MemberOfferDetail): MemberPreparedStatement = malformed {
-        val text = bytes.toString(StandardCharsets.UTF_8); val root = json.parseToJsonElement(text).jsonObject
+        val (root, raw) = MemberAuthenticationWire.passkeyResponse(bytes)
         require(root.keys == "profile operationID requestDigest reviewedRevision expiresAt canonical review operationState publicKey authorisation".split(' ').toSet())
         fun string(key: String) = root.getValue(key).jsonPrimitive.let { require(it.isString); it.content }
         require(string("profile") == MEMBER_STATEMENT_PROFILE && string("canonical") == local.canonical)
@@ -114,7 +113,7 @@ object MemberStatementWire {
         val envelope = JsonArray(listOf(JsonPrimitive(MEMBER_STATEMENT_PROFILE), JsonPrimitive(scope), JsonPrimitive(id), JsonPrimitive(digest), JsonPrimitive(revision))).toString()
         require(challenge == Canonical.challenge(envelope)) { "scope" }
         require(expiry <= mandate.lapsesAt) { "scope" }
-        MemberPreparedStatement(id, digest, revision, expiry, local.canonical, review, state, publicKey, MemberAuthenticationWire.rawObjectMember(text, "publicKey") ?: error("publicKey"), challenge, credentialId)
+        MemberPreparedStatement(id, digest, revision, expiry, local.canonical, review, state, publicKey, raw, challenge, credentialId)
     }
     private fun mandate(row: JsonObject, expectedId: String, household: String): Mandate {
         require(row.keys == "id household ceiling_out_of_network ceiling_daily cooling_seconds co_signers lapses_at version".split(' ').toSet())

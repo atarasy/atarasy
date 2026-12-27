@@ -54,6 +54,7 @@
 "Waiting for your helper and the separate notice." = "Waiting for your helper and the separate notice.";
 "We could not confirm that the review was closed. Check the result." = "We could not confirm that the review was closed. Check the result.";
 "We could not confirm that your old host was closed. Do not move again. Check both hosts first." = "We could not confirm that your old host was closed. Do not move again. Check both hosts first.";
+"Account deletion was not submitted. Refresh account status and try again." = "Account deletion was not submitted. Refresh account status and try again.";
 "We could not confirm the deletion. Check your account status before trying again." = "We could not confirm the deletion. Check your account status before trying again.";
 "We could not confirm the deletion. Do not repeat it. Refresh the account status first." = "We could not confirm the deletion. Do not repeat it. Refresh the account status first.";
 "We could not confirm the result. Check this request again before doing anything else." = "We could not confirm the result. Check this request again before doing anything else.";
@@ -66,7 +67,6 @@
 "We could not read the result. Check again later, and do not send it again." = "We could not read the result. Check again later, and do not send it again.";
 "We could not read the result. Check again later. A statement signed with another passkey cannot be read here. Do not sign this one again." = "We could not read the result. Check again later. A statement signed with another passkey cannot be read here. Do not sign this one again.";
 "You have been signed out. Sign in again." = "You have been signed out. Sign in again.";
-"Your account and everything stored for it have been deleted. This device is signed out." = "Your account and everything stored for it have been deleted. This device is signed out.";
 "Your approval was recorded. It gives no access to everyday records." = "Your approval was recorded. It gives no access to everyday records.";
 "Your copy is ready to save." = "Your copy is ready to save.";
 "Your data has moved. Sign in at the new host." = "Your data has moved. Sign in at the new host.";
@@ -93,3 +93,12 @@
 "Request declined. Nothing was shared." = "Request declined. Nothing was shared.";
 "This device's key does not match your encrypted records. They may have been set up on another device. Use Recovery, or delete this account and join again with a new invitation." = "This device's key does not match your encrypted records. They may have been set up on another device. Use Recovery, or delete this account and join again with a new invitation.";
 "Your records could not be opened on this device. Check your connection and try again." = "Your records could not be opened on this device. Check your connection and try again.";
+
+"The recovery fingerprint does not match. No share was sent." = "The recovery fingerprint does not match. No share was sent.";
+"The host deleted your account. This device is signed out." = "The host deleted your account. This device is signed out.";
+"The host deleted your account. Some saved data on this device could not be removed." = "The host deleted your account. Some saved data on this device could not be removed.";
+
+"This device still needs to remove saved data from a deleted account. Try again before signing in." = "This device still needs to remove saved data from a deleted account. Try again before signing in.";
+"Recovery request cancelled. You can begin a new request." = "Recovery request cancelled. You can begin a new request.";
+"The move is still pending. Try again when both hosts are available." = "The move is still pending. Try again when both hosts are available.";
+"The move was cancelled. Your current host is unchanged." = "The move was cancelled. Your current host is unchanged.";

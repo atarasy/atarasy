@@ -1,6 +1,7 @@
 package dev.atarasy.prototype
 
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.util.Base64
 import java.util.UUID
 import kotlinx.serialization.json.Json
@@ -36,6 +37,7 @@ data class MemberRecoveryCeremony(val id: String, val expiresAt: Long, val publi
 data class PreparedMemberRecoveryKey(val recoveryPublicKey: String, val ceremony: MemberRecoveryCeremony, val sessionId: String)
 data class PreparedMemberRecoveryConfiguration(val draft: MemberRecoveryConfigurationDraft, val recovererKeyDigest: String, val ceremony: MemberRecoveryCeremony, val sessionId: String)
 data class PreparedMemberRecoveryApproval(val request: MemberRecoveryRequest, val release: String, val ceremony: MemberRecoveryCeremony, val sessionId: String)
+data class PreparedMemberRecoveryCancellation(val request: MemberRecoveryRequest, val ceremony: MemberRecoveryCeremony, val sessionId: String)
 
 object MemberRecoveryWire {
     val requestKeys = setOf("profile", "id", "owner", "recoverer", "epoch", "requesterPublicKey", "state", "createdAt", "updatedAt", "recovererPacket", "release", "hostShare", "keyDigest")
@@ -97,13 +99,13 @@ object MemberRecoveryWire {
         }
         require(events.size <= 1_000 && events.map { it.id }.distinct().size == events.size); MemberRecoveryLog("atarasy.member-recovery-log.1", household, events)
     }
-    fun ceremony(text: String, environment: MemberEnvironment, now: Long): MemberRecoveryCeremony = malformed {
-        val root = json.parseToJsonElement(text).jsonObject; val id = root.text("id"); val expiry = root.number("expiresAt"); require(expiry > now)
+    fun ceremony(root: JsonObject, rawPublicKey: String, environment: MemberEnvironment, now: Long): MemberRecoveryCeremony = malformed {
+        val id = root.text("id"); val expiry = root.number("expiresAt"); require(expiry > now)
         val publicKey = root.getValue("publicKey").jsonObject; require(publicKey.keys == setOf("challenge", "rpId", "timeout", "userVerification", "allowCredentials"))
         require(publicKey.text("rpId") == environment.relyingPartyId && publicKey.text("userVerification") == "required"); publicKey.number("timeout")
         val allowed = publicKey.getValue("allowCredentials").jsonArray; require(allowed.size == 1); val credential = allowed.single().jsonObject
         require(credential.keys == setOf("type", "id") && credential.text("type") == "public-key")
-        MemberRecoveryCeremony(id, expiry, publicKey, MemberAuthenticationWire.rawObjectMember(text, "publicKey") ?: error("publicKey"), credential.text("id"))
+        MemberRecoveryCeremony(id, expiry, publicKey, rawPublicKey, credential.text("id"))
     }
     fun assertion(assertionJson: String, ceremony: MemberRecoveryCeremony, environment: MemberEnvironment, acceptedOrigins: Set<String>): JsonObject = malformed {
         val assertion = json.parseToJsonElement(assertionJson).jsonObject; require(assertion.text("id") == ceremony.credentialId) { "scope" }
@@ -133,66 +135,103 @@ class MemberRecoveryService(
     private val acceptedOrigins: Set<String> = setOf(environment.origin),
 ) {
     suspend fun keyStatus(): MemberRecoveryKeyStatus { val (reply, session) = get("/member/recovery/key"); return MemberRecoveryWire.keyStatus(reply.body, session.household) }
-    suspend fun prepareKey(publicKey: String): PreparedMemberRecoveryKey {
+    suspend fun prepareKey(publicKey: String, expected: MemberSessionInfo): PreparedMemberRecoveryKey {
         if (!MemberRecoveryWire.key(publicKey)) throw MemberFailure.Malformed
-        val body = buildJsonObject { put("publicKey", JsonPrimitive(publicKey)) }.toString().toByteArray(); val (reply, session) = post("/member/recovery/key/prepare", body)
-        val text = reply.body.toString(Charsets.UTF_8); val root = MemberRecoveryWire.objectOf(reply.body)
+        val body = buildJsonObject { put("publicKey", JsonPrimitive(publicKey)) }.toString().toByteArray(); val (reply, session) = post("/member/recovery/key/prepare", body, expected = expected)
+        val (root, rawPublicKey) = MemberAuthenticationWire.passkeyResponse(reply.body)
         if (root.keys != setOf("profile", "household", "recoveryPublicKey", "id", "expiresAt", "publicKey") || root["profile"] != JsonPrimitive("atarasy.member-recovery-key-registration.1") || root["household"] != JsonPrimitive(session.household) || root["recoveryPublicKey"] != JsonPrimitive(publicKey)) throw MemberFailure.ScopeMismatch
-        return PreparedMemberRecoveryKey(publicKey, MemberRecoveryWire.ceremony(text, environment, now()), session.id)
+        return PreparedMemberRecoveryKey(publicKey, MemberRecoveryWire.ceremony(root, rawPublicKey, environment, now()), session.id)
     }
     suspend fun registerKey(prepared: PreparedMemberRecoveryKey, assertionJson: String): MemberRecoveryKeyStatus {
-        active(prepared.sessionId); val assertion = MemberRecoveryWire.assertion(assertionJson, prepared.ceremony, environment, acceptedOrigins)
+        val expected = active(prepared.sessionId); val assertion = MemberRecoveryWire.assertion(assertionJson, prepared.ceremony, environment, acceptedOrigins)
         val body = buildJsonObject { put("preparation", JsonPrimitive(prepared.ceremony.id)); put("publicKey", JsonPrimitive(prepared.recoveryPublicKey)); put("assertion", assertion) }.toString().toByteArray()
-        val (reply, session) = post("/member/recovery/key/register", body); return MemberRecoveryWire.keyStatus(reply.body, session.household).also { if (it.publicKey != prepared.recoveryPublicKey) throw MemberFailure.ScopeMismatch }
+        val (reply, session) = post("/member/recovery/key/register", body, expected = expected); return MemberRecoveryWire.keyStatus(reply.body, session.household).also { if (it.publicKey != prepared.recoveryPublicKey) throw MemberFailure.ScopeMismatch }
     }
-    suspend fun participant(household: String): MemberRecoveryParticipantKey {
+    suspend fun participant(household: String, expected: MemberSessionInfo): MemberRecoveryParticipantKey {
         if (household.isEmpty()) throw MemberFailure.Malformed; val body = buildJsonObject { put("household", JsonPrimitive(household)) }.toString().toByteArray()
-        val (reply, _) = post("/member/recovery/participant", body); return MemberRecoveryWire.participant(reply.body, household)
+        val (reply, _) = post("/member/recovery/participant", body, expected = expected); return MemberRecoveryWire.participant(reply.body, household)
     }
     suspend fun configuration(): MemberRecoveryConfiguration { val (reply, session) = get("/member/recovery/configuration"); return MemberRecoveryWire.configuration(reply.body, session.household) }
-    suspend fun prepareConfiguration(draft: MemberRecoveryConfigurationDraft, recovererKeyDigest: String): PreparedMemberRecoveryConfiguration {
+    suspend fun prepareConfiguration(draft: MemberRecoveryConfigurationDraft, recovererKeyDigest: String, expected: MemberSessionInfo): PreparedMemberRecoveryConfiguration {
         if (!MemberRecoveryWire.b64(recovererKeyDigest, 32..32)) throw MemberFailure.Malformed
-        val (reply, session) = post("/member/recovery/configuration/prepare", MemberRecoveryWire.draftJson(draft).toString().toByteArray())
-        val text = reply.body.toString(Charsets.UTF_8); val root = MemberRecoveryWire.objectOf(reply.body)
+        val (reply, session) = post("/member/recovery/configuration/prepare", MemberRecoveryWire.draftJson(draft).toString().toByteArray(), expected = expected)
+        val (root, rawPublicKey) = MemberAuthenticationWire.passkeyResponse(reply.body)
         if (root.keys != setOf("profile", "configuration", "id", "expiresAt", "publicKey") || root["profile"] != JsonPrimitive("atarasy.member-recovery-configuration-review.1")) throw MemberFailure.Malformed
         val fixed = root.getValue("configuration").jsonObject
-        val expected = MemberRecoveryWire.draftJson(draft) + mapOf("owner" to JsonPrimitive(session.household), "recovererKeyDigest" to JsonPrimitive(recovererKeyDigest))
-        if (fixed != JsonObject(expected)) throw MemberFailure.ScopeMismatch
-        return PreparedMemberRecoveryConfiguration(draft, recovererKeyDigest, MemberRecoveryWire.ceremony(text, environment, now()), session.id)
+        val expectedReview = MemberRecoveryWire.draftJson(draft) + mapOf("owner" to JsonPrimitive(session.household), "recovererKeyDigest" to JsonPrimitive(recovererKeyDigest))
+        if (fixed != JsonObject(expectedReview)) throw MemberFailure.ScopeMismatch
+        return PreparedMemberRecoveryConfiguration(draft, recovererKeyDigest, MemberRecoveryWire.ceremony(root, rawPublicKey, environment, now()), session.id)
     }
     suspend fun submitConfiguration(prepared: PreparedMemberRecoveryConfiguration, assertionJson: String): MemberRecoveryConfiguration {
-        active(prepared.sessionId); val assertion = MemberRecoveryWire.assertion(assertionJson, prepared.ceremony, environment, acceptedOrigins)
+        val expected = active(prepared.sessionId); val assertion = MemberRecoveryWire.assertion(assertionJson, prepared.ceremony, environment, acceptedOrigins)
         val body = buildJsonObject { put("preparation", JsonPrimitive(prepared.ceremony.id)); put("configuration", MemberRecoveryWire.draftJson(prepared.draft)); put("assertion", assertion) }.toString().toByteArray()
-        val (reply, session) = post("/member/recovery/configuration/submit", body); return MemberRecoveryWire.configuration(reply.body, session.household).also {
+        val (reply, session) = post("/member/recovery/configuration/submit", body, expected = expected); return MemberRecoveryWire.configuration(reply.body, session.household).also {
             if (it.epoch != prepared.draft.epoch || it.recoverer != prepared.draft.recoverer || it.recovererKeyDigest != prepared.recovererKeyDigest || it.keyDigest != prepared.draft.keyDigest) throw MemberFailure.ScopeMismatch
         }
     }
-    suspend fun createRequest(requesterPublicKey: String): MemberRecoveryRequest {
+    suspend fun createRequest(requesterPublicKey: String, expected: MemberSessionInfo): MemberRecoveryRequest {
         if (!MemberRecoveryWire.key(requesterPublicKey)) throw MemberFailure.Malformed; val body = buildJsonObject { put("requesterPublicKey", JsonPrimitive(requesterPublicKey)) }.toString().toByteArray()
-        val (reply, session) = post("/member/recovery/requests", body, expectedStatus = 201); return MemberRecoveryWire.request(MemberRecoveryWire.objectOf(reply.body), session.household).also { if (it.owner != session.household || it.requesterPublicKey != requesterPublicKey) throw MemberFailure.ScopeMismatch }
+        val (reply, session) = post("/member/recovery/requests", body, expectedStatus = 201, expected = expected); return MemberRecoveryWire.request(MemberRecoveryWire.objectOf(reply.body), session.household).also { if (it.owner != session.household || it.requesterPublicKey != requesterPublicKey) throw MemberFailure.ScopeMismatch }
     }
     suspend fun requests(): List<MemberRecoveryRequest> { val (reply, session) = get("/member/recovery/requests"); return MemberRecoveryWire.requests(reply.body, session.household) }
     suspend fun request(id: String): MemberRecoveryRequest {
         canonicalId(id); val (reply, session) = get("/member/recovery/requests/$id"); return MemberRecoveryWire.request(MemberRecoveryWire.objectOf(reply.body), session.household).also { if (it.id != id) throw MemberFailure.ScopeMismatch }
     }
-    suspend fun prepareApproval(id: String, release: String): PreparedMemberRecoveryApproval {
+    suspend fun prepareApproval(id: String, release: String, expected: MemberSessionInfo): PreparedMemberRecoveryApproval {
         canonicalId(id); if (!MemberRecoveryWire.b64(release, 96..2048)) throw MemberFailure.Malformed
-        val body = buildJsonObject { put("release", JsonPrimitive(release)) }.toString().toByteArray(); val (reply, session) = post("/member/recovery/requests/$id/prepare", body)
-        val text = reply.body.toString(Charsets.UTF_8); val root = MemberRecoveryWire.objectOf(reply.body)
+        val body = buildJsonObject { put("release", JsonPrimitive(release)) }.toString().toByteArray(); val (reply, session) = post("/member/recovery/requests/$id/prepare", body, expected = expected)
+        val (root, rawPublicKey) = MemberAuthenticationWire.passkeyResponse(reply.body)
         if (root.keys != setOf("profile", "request", "release", "id", "expiresAt", "publicKey") || root["profile"] != JsonPrimitive("atarasy.member-recovery-approval-review.1") || root["release"] != JsonPrimitive(release)) throw MemberFailure.ScopeMismatch
         val request = MemberRecoveryWire.request(root.getValue("request"), session.household); if (request.id != id || request.recoverer != session.household) throw MemberFailure.ScopeMismatch
-        return PreparedMemberRecoveryApproval(request, release, MemberRecoveryWire.ceremony(text, environment, now()), session.id)
+        return PreparedMemberRecoveryApproval(request, release, MemberRecoveryWire.ceremony(root, rawPublicKey, environment, now()), session.id)
     }
     suspend fun approve(prepared: PreparedMemberRecoveryApproval, assertionJson: String): MemberRecoveryRequest {
-        active(prepared.sessionId); val assertion = MemberRecoveryWire.assertion(assertionJson, prepared.ceremony, environment, acceptedOrigins)
+        val expected = active(prepared.sessionId); val assertion = MemberRecoveryWire.assertion(assertionJson, prepared.ceremony, environment, acceptedOrigins)
         val body = buildJsonObject { put("preparation", JsonPrimitive(prepared.ceremony.id)); put("release", JsonPrimitive(prepared.release)); put("assertion", assertion) }.toString().toByteArray()
-        val (reply, session) = post("/member/recovery/requests/${prepared.request.id}/approve", body)
+        val (reply, session) = post("/member/recovery/requests/${prepared.request.id}/approve", body, expected = expected)
         return MemberRecoveryWire.request(MemberRecoveryWire.objectOf(reply.body), session.household).also { if (it.id != prepared.request.id || it.state !in setOf("approved", "completed")) throw MemberFailure.ScopeMismatch }
     }
+    suspend fun prepareCancellation(request: MemberRecoveryRequest, expected: MemberSessionInfo): PreparedMemberRecoveryCancellation {
+        canonicalId(request.id)
+        if (request.owner != expected.household || request.state !in setOf("pending", "approved")) throw MemberFailure.ScopeMismatch
+        val (reply, session) = post("/member/recovery/requests/${request.id}/cancel/prepare", "{}".toByteArray(), expected = expected)
+        val (root, rawPublicKey) = MemberAuthenticationWire.passkeyResponse(reply.body)
+        if (root.keys != setOf("request", "id", "expiresAt", "publicKey")) throw MemberFailure.Malformed
+        val reviewed = MemberRecoveryWire.request(root.getValue("request"), session.household)
+        if (reviewed != request) throw MemberFailure.ScopeMismatch
+        val ceremony = MemberRecoveryWire.ceremony(root, rawPublicKey, environment, now())
+        canonicalId(ceremony.id)
+        val committed = JsonArray(listOf(
+            "atarasy.member-recovery-cancel.1", session.household, request.id, request.owner, request.recoverer,
+            request.epoch.toString(), request.state,
+        ).map(::JsonPrimitive)).toString()
+        val challenge = MemberPrivateNodeCodec.b64(MessageDigest.getInstance("SHA-256").digest(committed.toByteArray(Charsets.UTF_8)))
+        if (ceremony.publicKey["challenge"] != JsonPrimitive(challenge)) throw MemberFailure.ScopeMismatch
+        return PreparedMemberRecoveryCancellation(reviewed, ceremony, session.id)
+    }
+
+    suspend fun cancel(prepared: PreparedMemberRecoveryCancellation, assertionJson: String): MemberRecoveryRequest {
+        val expected = active(prepared.sessionId)
+        val original = prepared.request
+        if (original.owner != expected.household || prepared.ceremony.expiresAt <= now()) throw MemberFailure.ScopeMismatch
+        val assertion = MemberRecoveryWire.assertion(assertionJson, prepared.ceremony, environment, acceptedOrigins)
+        val body = buildJsonObject {
+            put("preparation", JsonPrimitive(prepared.ceremony.id))
+            put("assertion", assertion)
+        }.toString().toByteArray()
+        val (reply, session) = post("/member/recovery/requests/${original.id}/cancel", body, expected = expected)
+        val result = MemberRecoveryWire.request(MemberRecoveryWire.objectOf(reply.body), session.household)
+        if (result != original.copy(state = "cancelled", updatedAt = result.updatedAt) || result.updatedAt < original.updatedAt) {
+            throw MemberFailure.ScopeMismatch
+        }
+        return result
+    }
+
     suspend fun log(): MemberRecoveryLog { val (reply, session) = get("/member/recovery/log"); return MemberRecoveryWire.log(reply.body, session.household) }
-    private suspend fun active(id: String) { if (sessions.activeInfo().id != id) throw MemberFailure.ScopeMismatch }
+    private suspend fun active(id: String): MemberSessionInfo = sessions.activeInfo().also { if (it.id != id) throw MemberFailure.ScopeMismatch }
     private suspend fun get(path: String) = sessions.readWithSession(path).also { json(it.first, 200) }
-    private suspend fun post(path: String, body: ByteArray, expectedStatus: Int = 200) = sessions.readWithSession(path, body = body).also { json(it.first, expectedStatus) }
+    private suspend fun post(path: String, body: ByteArray, expectedStatus: Int = 200, expected: MemberSessionInfo? = null) =
+        sessions.readWithSession(path, body = body, expected = expected).also { json(it.first, expectedStatus) }
     private fun json(reply: MemberHttpResponse, status: Int) { if (reply.status != status) throw MemberFailure.Http(reply.status); if (reply.contentType?.substringBefore(';')?.trim()?.lowercase() != "application/json") throw MemberFailure.Malformed }
     private fun canonicalId(id: String) { try { require(UUID.fromString(id).toString() == id) } catch (_: Exception) { throw MemberFailure.Malformed } }
 }

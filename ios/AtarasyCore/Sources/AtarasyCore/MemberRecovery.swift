@@ -131,6 +131,31 @@ public enum MemberRecoveryPackets {
         let box = try AES.GCM.SealedBox(nonce: .init(data: nonce), ciphertext: sealed.dropLast(16), tag: sealed.suffix(16))
         return try AES.GCM.open(box, using: key, authenticating: try aad(context))
     }
+    public static func sealRelease(_ share: MemberRecoveryShare, helper: MemberRecoveryKeyPair, requester: String, context: MemberRecoveryPacketContext) throws -> String {
+        guard share.participant == .recoverer else { throw MemberFailure.invalidInput }
+        let key = try releaseKey(local: helper, peer: requester, helper: helper.publicKey, requester: requester, context: context)
+        let tag = HMAC<SHA256>.authenticationCode(for: share.bytes, using: key)
+        return try seal(share.bytes + Data(tag), recipientPublicKey: requester, context: context)
+    }
+
+    public static func openRelease(_ encoded: String, requester: MemberRecoveryKeyPair, helper: String, context: MemberRecoveryPacketContext) throws -> MemberRecoveryShare {
+        let clear = try open(encoded, recipient: requester, context: context)
+        guard clear.count == 96 else { throw MemberFailure.storage }
+        let share = Data(clear.prefix(64))
+        let key = try releaseKey(local: requester, peer: helper, helper: helper, requester: requester.publicKey, context: context)
+        guard HMAC<SHA256>.isValidAuthenticationCode(Data(clear.suffix(32)), authenticating: share, using: key) else { throw MemberFailure.storage }
+        return try MemberRecoveryShare(participant: .recoverer, bytes: share)
+    }
+
+    private static func releaseKey(local: MemberRecoveryKeyPair, peer: String, helper: String, requester: String, context: MemberRecoveryPacketContext) throws -> SymmetricKey {
+        guard context.purpose == "requester-release", helper != requester else { throw MemberFailure.invalidInput }
+        // Ephemeral packet encryption authenticates ciphertext integrity. The static agreement binds the share to the confirmed helper.
+        let info = MemberRecoveryCodec.canonical(["atarasy.member-recovery-release-auth.1", context.owner, context.recoverer,
+            context.reference, String(context.epoch), helper, requester])
+        let peerKey = try P256.KeyAgreement.PublicKey(x963Representation: MemberRecoveryCodec.data(peer))
+        let shared = try local.privateKey.sharedSecretFromKeyAgreement(with: peerKey)
+        return shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: Data(repeating: 0, count: 32), sharedInfo: info, outputByteCount: 32)
+    }
 }
 
 private enum MemberRecoverySharesRandom {
@@ -147,6 +172,7 @@ public protocol MemberRecoveryMaterialVault: Sendable {
     func saveDeviceShare(_ share: MemberRecoveryShare, scope: String, epoch: Int64) throws
     func deviceShare(scope: String, epoch: Int64) throws -> MemberRecoveryShare?
     func removeRequesterKey(scope: String) throws
+    func removeAll(scope: String) throws
 }
 
 public final class KeychainMemberRecoveryMaterialVault: MemberRecoveryMaterialVault, Sendable {
@@ -184,8 +210,33 @@ public final class KeychainMemberRecoveryMaterialVault: MemberRecoveryMaterialVa
     public func deviceShare(scope: String, epoch: Int64) throws -> MemberRecoveryShare? {
         guard epoch > 0 else { throw MemberFailure.invalidInput }; guard let bytes = try read(account("device", scope: scope, epoch: epoch)) else { return nil }; return try .init(participant: .device, bytes: bytes)
     }
+    private func remove(account: String) throws {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account, kSecAttrSynchronizable as String: false]
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw MemberFailure.storage }
+    }
     public func removeRequesterKey(scope: String) throws {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: try account("requester", scope: scope), kSecAttrSynchronizable as String: false]
-        let status = SecItemDelete(query as CFDictionary); guard status == errSecSuccess || status == errSecItemNotFound else { throw MemberFailure.storage }
+        try remove(account: account("requester", scope: scope))
+    }
+    public func removeAll(scope: String) throws {
+        let agreement = try account("agreement", scope: scope)
+        let requester = try account("requester", scope: scope)
+        let devicePrefix = try account("device", scope: scope) + "."
+        var complete = true
+        for name in [agreement, requester] {
+            do { try remove(account: name) } catch { complete = false }
+        }
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrSynchronizable as String: false, kSecReturnAttributes as String: true, kSecMatchLimit as String: kSecMatchLimitAll]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status != errSecItemNotFound {
+            guard status == errSecSuccess, let rows = result as? [[String: Any]] else { throw MemberFailure.storage }
+            for row in rows {
+                guard let name = row[kSecAttrAccount as String] as? String else { complete = false; continue }
+                guard name.hasPrefix(devicePrefix) else { continue }
+                do { try remove(account: name) } catch { complete = false }
+            }
+        }
+        guard complete else { throw MemberFailure.storage }
     }
 }

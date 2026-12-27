@@ -3,6 +3,7 @@ import Foundation
 public enum MemberLogoutOutcome: Sendable { case noLocalSession, revoked }
 public actor MemberClient {
     let environment: MemberEnvironment
+    let fencedHostMove: Bool
     private let transport: any MemberHTTPTransport
     private let vault: any MemberSessionVault
     let now: @Sendable () -> Int64
@@ -11,8 +12,8 @@ public actor MemberClient {
     private var authenticating = false
     private var mandateReview: MemberMandateReview?
     private var mandateChangeReview: PreparedMemberMandateChange?
-    public init(environment: MemberEnvironment, transport: any MemberHTTPTransport, vault: any MemberSessionVault, now: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }) {
-        self.environment = environment; self.transport = transport; self.vault = vault; self.now = now
+    public init(environment: MemberEnvironment, transport: any MemberHTTPTransport, vault: any MemberSessionVault, now: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }, fencedHostMove: Bool = false) {
+        self.environment = environment; self.transport = transport; self.vault = vault; self.now = now; self.fencedHostMove = fencedHostMove
     }
     public func lockLocalAccess() async {
         generation &+= 1; active = nil; mandateReview = nil; mandateChangeReview = nil
@@ -23,8 +24,31 @@ public actor MemberClient {
     }
     func removeRetiredLocalSession(_ expected: MemberSessionInfo) throws {
         guard let active, active.info == expected else { throw MemberFailure.superseded }
-        try vault.remove(environment: environment, household: expected.household)
         generation &+= 1; self.active = nil; mandateReview = nil; mandateChangeReview = nil
+        try vault.remove(environment: environment, household: expected.household)
+    }
+    func recordConfirmedDeletion(household: String) throws {
+        if let journal = vault as? any MemberCleanupJournal {
+            try journal.recordCleanup(environment: environment, household: household)
+        }
+    }
+    public func forgetSavedSession(household: String) throws {
+        try discardSavedSession(household: household)
+    }
+    func discardSavedSession(household: String) throws {
+        if let active, same(active.info.household, household) {
+            generation &+= 1
+            self.active = nil
+            mandateReview = nil
+            mandateChangeReview = nil
+        }
+        try vault.remove(environment: environment, household: household)
+    }
+    private func requireNoPendingCleanup() throws {
+        if let journal = vault as? any MemberCleanupJournal,
+           try journal.pendingCleanup(environment: environment) != nil {
+            throw MemberFailure.storage
+        }
     }
     private func same(_ a: String, _ b: String) -> Bool { Data(a.utf8) == Data(b.utf8) }
     private func live(_ expiry: Int64) -> Bool { expiry > now() && expiry <= 9_007_199_254_740_991 }
@@ -72,6 +96,7 @@ public actor MemberClient {
         return value
     }
     public func registrationOptions(invitation: String) async throws -> MemberCeremony {
+        try requireNoPendingCleanup()
         guard invitation.range(of: "^aen1_[A-Za-z0-9_-]{43}\\z", options: .regularExpression) != nil else { throw MemberFailure.invalidInput }
         let started = generation
         let reply = try await send("/auth/enrollment/options", body: JSONEncoder().encode(["invitation": invitation]))
@@ -79,6 +104,7 @@ public actor MemberClient {
         return try ceremony(reply, registration: true)
     }
     public func loginOptions() async throws -> MemberCeremony {
+        try requireNoPendingCleanup()
         let started = generation
         let reply = try await send("/auth/login/options", body: Data("{}".utf8))
         guard started == generation else { throw MemberFailure.superseded }
@@ -86,6 +112,7 @@ public actor MemberClient {
     }
     private struct Verification: Encodable { let id: String; let response: MemberPasskeyResponse }
     public func register(ceremony: MemberCeremony, response: MemberPasskeyResponse) async throws {
+        try requireNoPendingCleanup()
         guard live(ceremony.expiresAt) else { throw MemberFailure.expired }
         struct Registered: Decodable { let registered: Bool }
         do {
@@ -95,6 +122,7 @@ public actor MemberClient {
         catch { throw MemberFailure.uncertainVerification }
     }
     public func login(ceremony: MemberCeremony, response: MemberPasskeyResponse) async throws -> MemberSessionInfo {
+        try requireNoPendingCleanup()
         guard !authenticating else { throw MemberFailure.busy }
         guard live(ceremony.expiresAt) else { throw MemberFailure.expired }
         authenticating = true; defer { authenticating = false }
@@ -116,6 +144,7 @@ public actor MemberClient {
         catch { throw MemberFailure.uncertainVerification }
     }
     public func restore(household: String) async throws -> MemberSessionInfo? {
+        try requireNoPendingCleanup()
         generation &+= 1; let started = generation; active = nil
         let saved: StoredMemberSession?
         do { saved = try vault.load(environment: environment, household: household) } catch { throw MemberFailure.storage }
@@ -132,17 +161,30 @@ public actor MemberClient {
         try vault.save(current, environment: environment); active = current; return info
     }
     public func logout() async throws -> MemberLogoutOutcome {
+        try await logout(expected: nil)
+    }
+    func endHostMoveSession(_ expected: MemberSessionInfo) async {
+        _ = try? await logout(expected: expected)
+    }
+    private func logout(expected: MemberSessionInfo?) async throws -> MemberLogoutOutcome {
+        if let expected, active?.info != expected { return .noLocalSession }
         generation &+= 1; let old = active; active = nil
         guard let old else { return .noLocalSession }
-        do { try vault.remove(environment: environment, household: old.info.household) } catch { throw MemberFailure.storage }
+        let localRemoval = Result { try vault.remove(environment: environment, household: old.info.household) }
+        let revoked: Bool
         do {
             let reply = try await send("/auth/logout", body: Data("{}".utf8), token: old.token)
-            guard reply.status == 204, reply.data.isEmpty else { throw MemberFailure.malformed }
-            return .revoked
-        } catch { throw MemberFailure.remoteLogoutUnconfirmed }
+            revoked = reply.status == 204 && reply.data.isEmpty
+        } catch { revoked = false }
+        guard case .success = localRemoval else { throw MemberFailure.storage }
+        guard revoked else { throw MemberFailure.remoteLogoutUnconfirmed }
+        return .revoked
     }
-    func read(_ path: String, query: [URLQueryItem] = [], body: Data? = nil) async throws -> (MemberHTTPReply, MemberSessionInfo) {
+    func read(_ path: String, query: [URLQueryItem] = [], body: Data? = nil, expectedHousehold: String? = nil, expectedSession: MemberSessionInfo? = nil) async throws -> (MemberHTTPReply, MemberSessionInfo) {
         guard let session = active else { throw MemberFailure.expired }
+        if let expectedSession, !same(expectedSession.id, session.info.id) || !same(expectedSession.household, session.info.household) ||
+            expectedSession.expiresAt != session.info.expiresAt { throw MemberFailure.superseded }
+        if let expectedHousehold, !same(expectedHousehold, session.info.household) { throw MemberFailure.scopeMismatch }
         guard live(session.info.expiresAt) else {
             generation &+= 1; active = nil; try vault.remove(environment: environment, household: session.info.household); throw MemberFailure.expired
         }
@@ -152,6 +194,27 @@ public actor MemberClient {
         guard live(session.info.expiresAt) else { active = nil; generation &+= 1; try vault.remove(environment: environment, household: session.info.household); throw MemberFailure.expired }
         if reply.status == 401 { active = nil; generation &+= 1; try vault.remove(environment: environment, household: session.info.household); throw MemberFailure.http(401) }
         return (reply, session.info)
+    }
+    func submitLeave(_ prepared: PreparedMemberLeave, body: Data) async throws -> (MemberHTTPReply, MemberSessionInfo) {
+        try Task.checkCancellation()
+        let info = try requireActiveSession(prepared.sessionID)
+        guard same(info.id, prepared.sessionID), same(info.household, prepared.household), let session = active else { throw MemberFailure.scopeMismatch }
+        let started = generation
+        // Once dispatched, the receipt remains actionable if the UI closes or the device locks.
+        let submission = Task {
+            guard started == generation else { throw MemberFailure.superseded }
+            return try await send("/member/account/leave/submit", body: body, token: session.token)
+        }
+        let reply = try await submission.value
+        if reply.status == 200 { return (reply, info) }
+        guard started == generation else { throw MemberFailure.superseded }
+        if reply.status == 401 {
+            generation &+= 1
+            active = nil
+            try vault.remove(environment: environment, household: info.household)
+            throw MemberFailure.http(401)
+        }
+        return (reply, info)
     }
     private func identifier(_ id: String) throws {
         guard id.range(of: "^[A-Za-z0-9_-]+\\z", options: .regularExpression) != nil else { throw MemberFailure.invalidInput }
@@ -191,7 +254,7 @@ public actor MemberClient {
             guard same(session.household, detail.household), session.presenters.contains(where: { same($0, detail.presenter) }) else { throw MemberFailure.scopeMismatch }
             let receipt = try ReferenceResponseReader.settlement(status: reply.status, contentType: reply.contentType, data: reply.data, expectedOffer: detail.id)
             guard same(receipt.payer, detail.household), same(receipt.signedBy, detail.presenter) else { throw MemberFailure.scopeMismatch }
-            let corrections = await readCorrections(offerID: detail.id, household: detail.household, presenter: detail.presenter)
+            let corrections = await readCorrections(offerID: detail.id, household: detail.household, presenter: detail.presenter, charged: receipt.charged)
             return .settlement(receipt, corrections, detail.disclosures)
         }
         let (reply, session) = try await read("/offers/" + detail.id + (detail.binding == "physical" ? "/statement" : "/approval"))
@@ -223,11 +286,13 @@ public actor MemberClient {
     /// corrected), a malformed body or a scope mismatch is read as "nothing to show" and
     /// swallowed here: this screen's settlement must stand on its own even when the
     /// corrections read fails, so no failure of this call ever reaches the caller.
-    private func readCorrections(offerID: String, household: String, presenter: String) async -> MemberCorrections? {
+    private func readCorrections(offerID: String, household: String, presenter: String, charged: Int64) async -> MemberCorrections? {
         guard let (reply, session) = try? await read("/offers/" + offerID + "/corrections"),
-              same(session.household, household), session.presenters.contains(where: { same($0, presenter) })
+              same(session.household, household), session.presenters.contains(where: { same($0, presenter) }),
+              let corrections = try? ReferenceResponseReader.corrections(status: reply.status, contentType: reply.contentType, data: reply.data, expectedOffer: offerID),
+              corrections.original.charged == charged
         else { return nil }
-        return try? ReferenceResponseReader.corrections(status: reply.status, contentType: reply.contentType, data: reply.data, expectedOffer: offerID)
+        return corrections
     }
     public func mandate(id: String) async throws -> Mandate {
         try mandateIdentifier(id); let (reply, info) = try await read("/_node/mandates/" + id)
@@ -446,17 +511,22 @@ extension MemberClient {
         var change: MemberMandateChange { .init(id: id, before: before, mandate: mandate, requiredSigners: requiredSigners, signedBy: signedBy, state: state, createdAt: createdAt, updatedAt: updatedAt) }
     }
     private func checkedChange(_ change: MemberMandateChange, session: MemberSessionInfo) throws {
-        guard UUID(uuidString: change.id)?.uuidString.lowercased() == change.id,
-              change.before.id == change.mandate.id,
-              change.before.household == change.mandate.household,
-              change.mandate.version == change.before.version + 1,
+        let nextVersion = change.before.version.addingReportingOverflow(1)
+        let required = Set(change.requiredSigners.map { Data($0.utf8) })
+        let signed = Set(change.signedBy.map { Data($0.utf8) })
+        let owner = Data(change.mandate.household.utf8)
+        let viewer = Data(session.household.utf8)
+        guard !nextVersion.overflow,
+              UUID(uuidString: change.id)?.uuidString.lowercased() == change.id,
+              same(change.before.id, change.mandate.id),
+              same(change.before.household, change.mandate.household),
+              change.mandate.version == nextVersion.partialValue,
               ["pending", "effective", "cancelled", "stale"].contains(change.state),
               change.createdAt >= 0, change.updatedAt >= change.createdAt,
-              Set(change.requiredSigners).count == change.requiredSigners.count,
-              Set(change.signedBy).count == change.signedBy.count,
-              change.signedBy.allSatisfy(change.requiredSigners.contains),
-              change.requiredSigners.contains(change.mandate.household),
-              change.mandate.household == session.household || change.requiredSigners.contains(session.household) else { throw MemberFailure.scopeMismatch }
+              required.count == change.requiredSigners.count,
+              signed.count == change.signedBy.count,
+              signed.isSubset(of: required), required.contains(owner),
+              owner == viewer || required.contains(viewer) else { throw MemberFailure.scopeMismatch }
         try mandateIdentifier(change.mandate.id)
         try Canonical.validateMandate(.init(id: change.before.id, household: change.before.household, ceilingOutOfNetwork: change.before.ceilingOutOfNetwork, ceilingDaily: change.before.ceilingDaily, coolingSeconds: change.before.coolingSeconds, coSigners: change.before.coSigners, lapsesAt: change.before.lapsesAt, version: change.before.version))
         try Canonical.validateMandate(.init(id: change.mandate.id, household: change.mandate.household, ceilingOutOfNetwork: change.mandate.ceilingOutOfNetwork, ceilingDaily: change.mandate.ceilingDaily, coolingSeconds: change.mandate.coolingSeconds, coSigners: change.mandate.coSigners, lapsesAt: change.mandate.lapsesAt, version: change.mandate.version))

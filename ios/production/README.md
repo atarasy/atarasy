@@ -19,10 +19,10 @@ Run `xcodegen generate --spec ios/project.yml` and select the `AtarasyProduction
 
 ```sh
 python3 ios/development/verify.py --profile-dir ios/production --app /absolute/path/to/AtarasyPrototype.app
-python3 ios/development/verify.py --profile-dir ios/production --app /absolute/path/to/AtarasyPrototype.app --signed-entitlements /absolute/path/to/entitlements.plist
+python3 ios/development/verify.py --profile-dir ios/production --app /absolute/path/to/AtarasyPrototype.app --verify-signature
 ```
 
-The second form compares a signed build's exported entitlements (`codesign -d --entitlements :- <app>`) with this directory.
+The second form checks an Apple-team-signed export. It verifies the bundle signature and reads the entitlements from the same protected copy. The existing `--signed-entitlements` option compares a detached report when only that report is available. Add `--expect-leave-confirmation` only for an archive built with `ATARASY_LEAVE_CONFIRMATION=YES` after its host supports the confirmed-deletion protocol. A configured host move requires `ATARASY_FENCED_HOST_MOVE=YES`, a reviewed `AtarasyMoveTargetEnvironment` and `AtarasyMoveTargetOrigin` in the bundle, and a separate relying party. Provide `--move-profile-dir` with that target’s reviewed identity and AASA candidate, and include both `webcredentials` domains in configured and exported entitlements. Verify support for the fenced protocol on both peers before shipping. Use the signature mode on the signed export and verify the live domain association and device behaviour for release acceptance.
 
 ## Signed build, 2026-09-23
 

@@ -34,10 +34,26 @@
 import { createPrivateKey, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { referenceTokenHeader, requireReferenceToken } from "../src/reference-engine.js";
 
-const ENGINE = process.env.VALENCE_ENGINE_URL ?? "http://localhost:8787";
+function scratchEngine(): string {
+  let url: URL;
+  try {
+    url = new URL(process.env.VALENCE_ENGINE_URL ?? "http://localhost:8787");
+  } catch {
+    throw new Error("Set VALENCE_ENGINE_URL to a local scratch engine.");
+  }
+  if (!["http:", "https:"].includes(url.protocol) ||
+      !["localhost", "127.0.0.1"].includes(url.hostname) ||
+      url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+    throw new Error("The sample publisher only writes to a local scratch engine.");
+  }
+  return url.origin;
+}
 const PRESENTER = "sample-presenter";
 const MERCHANT = "sample-merchant";
+const uuidPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const referenceToken = requireReferenceToken(process.env.VALENCE_REFERENCE_TOKEN);
 // Overridable so a test can point this at a scratch file instead of the
 // working tree's own `.ops01/`.
 const KEY_FILE = process.env.PRESENT_SAMPLE_KEY_FILE ?? join(import.meta.dir, "..", ".ops01", "sample-presenter.json");
@@ -98,38 +114,51 @@ function makeKeyPair(): StoredKeyPair {
 
 function loadOrCreateKeys(): Store {
   if (existsSync(KEY_FILE)) {
-    return JSON.parse(readFileSync(KEY_FILE, "utf8")) as Store;
+    try {
+      return JSON.parse(readFileSync(KEY_FILE, "utf8")) as Store;
+    } catch {
+      throw new Error("Could not load the local sample key file.");
+    }
   }
   const store: Store = { presenter: makeKeyPair(), merchant: makeKeyPair() };
   mkdirSync(dirname(KEY_FILE), { recursive: true });
-  writeFileSync(KEY_FILE, JSON.stringify(store, null, 2) + "\n", { mode: 0o600 });
+  writeFileSync(KEY_FILE, JSON.stringify(store, null, 2) + "\n", { flag: "wx", mode: 0o600 });
   return store;
 }
 
-async function post(path: string, body: unknown): Promise<{ status: number; body: Record<string, unknown> }> {
+async function post(engine: string, path: string, body: unknown): Promise<{ status: number; body: Record<string, unknown> }> {
   let r: Response;
   try {
-    r = await fetch(`${ENGINE}${path}`, {
+    r = await fetch(`${engine}${path}`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      redirect: "error",
+      headers: { "content-type": "application/json", [referenceTokenHeader]: referenceToken },
       body: JSON.stringify(body),
     });
-  } catch (err) {
-    throw new Error(`could not reach the engine at ${ENGINE}${path}: ${(err as Error).message}. Is it running?`);
+  } catch {
+    throw new Error("Could not reach the local scratch engine. Is it running?");
   }
-  const text = await r.text();
-  return { status: r.status, body: (text ? JSON.parse(text) : {}) as Record<string, unknown> };
+  try {
+    const text = await r.text();
+    if (text.includes(referenceToken)) throw new Error("Unexpected credential in response");
+    const body: unknown = text ? JSON.parse(text) : {};
+    if (typeof body !== "object" || body === null || Array.isArray(body)) throw new Error("Expected a JSON object");
+    return { status: r.status, body: body as Record<string, unknown> };
+  } catch {
+    throw new Error("The local scratch engine returned an unreadable response.");
+  }
 }
 
 async function main() {
+  const engine = scratchEngine();
   const keys = loadOrCreateKeys();
   const presenterKey = createPrivateKey(keys.presenter.privateKeyPem);
   const merchantKey = createPrivateKey(keys.merchant.privateKeyPem);
 
-  const registered = await post("/_identities", { key: PRESENTER, public_key: keys.presenter.publicKeyPem, attested: true });
-  if (registered.status !== 201) throw new Error(`could not register the presenter identity: ${JSON.stringify(registered.body)}`);
-  const registeredMerchant = await post("/_identities", { key: MERCHANT, public_key: keys.merchant.publicKeyPem, attested: false });
-  if (registeredMerchant.status !== 201) throw new Error(`could not register the merchant identity: ${JSON.stringify(registeredMerchant.body)}`);
+  const registered = await post(engine, "/_identities", { key: PRESENTER, public_key: keys.presenter.publicKeyPem, attested: true });
+  if (registered.status !== 201) throw new Error(`could not register the presenter identity: HTTP ${registered.status}`);
+  const registeredMerchant = await post(engine, "/_identities", { key: MERCHANT, public_key: keys.merchant.publicKeyPem, attested: false });
+  if (registeredMerchant.status !== 201) throw new Error(`could not register the merchant identity: HTTP ${registeredMerchant.status}`);
 
   // A fresh product each run: the exploration floor is met by novelty, and a
   // one-product catalogue this household has already seen has nothing left.
@@ -139,11 +168,11 @@ async function main() {
     presenter: PRESENTER,
     products: { [product]: { merchant: MERCHANT, maker: "Sample Tea Co.", ships: "sample-carrier", price: 900 } },
   };
-  const configPosted = await post("/_presenter/configs", {
+  const configPosted = await post(engine, "/_presenter/configs", {
     ...config,
     signature: sign(null, canonicalConfig(config), presenterKey).toString("base64"),
   });
-  if (configPosted.status !== 201) throw new Error(`could not publish the catalogue: ${JSON.stringify(configPosted.body)}`);
+  if (configPosted.status !== 201) throw new Error(`could not publish the catalogue: HTTP ${configPosted.status}`);
 
   const disclosure = {
     merchant: MERCHANT,
@@ -155,13 +184,13 @@ async function main() {
       { label: "returns", value: "return what you decline; nothing to pay for it" },
     ],
   };
-  const disclosed = await post("/_disclosures", {
+  const disclosed = await post(engine, "/_disclosures", {
     ...disclosure,
     signature: sign(null, canonicalDisclosure(disclosure), merchantKey).toString("base64"),
   });
-  if (disclosed.status !== 201) throw new Error(`could not publish the disclosure: ${JSON.stringify(disclosed.body)}`);
+  if (disclosed.status !== 201) throw new Error(`could not publish the disclosure: HTTP ${disclosed.status}`);
 
-  const created = await post("/offers", {
+  const created = await post(engine, "/offers", {
     binding: "digital",
     household,
     purpose: "trial",
@@ -177,23 +206,27 @@ async function main() {
     giver: null,
     candidates: [{ product, quantity: 1, predicted_conversion: 0.5, is_exploration: true, given_by: null }],
   });
-  if (created.status !== 201) throw new Error(`could not create the offer: ${JSON.stringify(created.body)}`);
-  const offer = created.body as { id: string; candidates: { id: string }[] };
-  const candidateId = offer.candidates[0]!.id;
+  if (created.status !== 201) throw new Error(`could not create the offer: HTTP ${created.status}`);
+  const offerId = created.body.id;
+  const candidates = created.body.candidates;
+  const candidateId: unknown = Array.isArray(candidates) ? candidates[0]?.id : undefined;
+  if (typeof offerId !== "string" || !uuidPattern.test(offerId) || typeof candidateId !== "string" || !uuidPattern.test(candidateId)) {
+    throw new Error("The local scratch engine returned invalid offer references.");
+  }
 
-  const deliberated = await post(`/offers/${offer.id}/deliberation`, {
+  const deliberated = await post(engine, `/offers/${offerId}/deliberation`, {
     per_candidate: {
       [candidateId]: { alternatives: ["a smaller tin"], argument_against: "this is only here so you can see how a decline works" },
     },
     excluded: [],
     mandate: { kind: "individual", scope: "this offer", lapses_at: null },
   });
-  if (deliberated.status !== 201) throw new Error(`could not record the deliberation: ${JSON.stringify(deliberated.body)}`);
+  if (deliberated.status !== 201) throw new Error(`could not record the deliberation: HTTP ${deliberated.status}`);
 
-  const presented = await post(`/offers/${offer.id}/present`, {});
-  if (presented.status !== 200) throw new Error(`could not present the offer: ${JSON.stringify(presented.body)}`);
+  const presented = await post(engine, `/offers/${offerId}/present`, {});
+  if (presented.status !== 200) throw new Error(`could not present the offer: HTTP ${presented.status}`);
 
-  console.log(`Presented offer ${offer.id} (product ${product}, ¥${config.products[product]!.price}) to ${household}.`);
+  console.log(`Presented offer ${offerId} (product ${product}, ¥${config.products[product]!.price}) to ${household}.`);
   console.log(`It will appear on the hub once the hub is started with VALENCE_PRESENTERS=${PRESENTER}.`);
 }
 

@@ -23,15 +23,36 @@ This hub, the [iOS client](ios/README.md) and the [Android client](android/READM
 
 The iOS app is in TestFlight, internal group only, build 1.0 (5). The pilot is one device per household: a second device or a reinstall reaches a locked private-node screen by design (vault `81`). A second option, deriving the ledger key from the passkey, is to be measured by the procedure in vault `81` §6 before anything is built; the two-device measurement has not yet run.
 
-## Running it
+## Building the authenticated member Inbox
+
+```sh
+bun scripts/build-member-web.ts /path/to/member-web-assets
+```
+
+Serve the generated `index.html` at `/member-web/` and `app.js` at `/member-web/app.js` on the HTTPS origin configured in the hosted Valence member service. Route the Inbox endpoints to the member service on the same origin. The Inbox uses `/auth/*`, `/offers`, `/offers/{id}` and its `/approval` and `/statement` children, `/_node/mandates/{id}`, `/member/mandates/{list,prepare,submit}`, `/member/decisions/prepare`, `/member/withdrawals/prepare`, `/member/withdrawals/eligible/{offer}`, `/member/statements/prepare`, and `/member/operations/{id}` and its `/submit`, `/outcome` and `/cancel` children. Pass through its bearer authentication and private response headers. Serve the HTML with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and a Content Security Policy that includes `frame-ancestors 'none'`.
+
+For the existing Vercel member service, assemble the reviewed Valence API build and Inbox into one release directory.
+
+```sh
+bun scripts/build-member-web-release.ts production /path/to/reviewed/valence/experiments/member-postgres /path/to/built-valence-api "$REVIEWED_API_FINGERPRINT" /path/to/new-member-release
+```
+
+Use the same Valence revision for the package path and API build. Take the input fingerprint from the reviewed build log. The assembler checks the API identity and contents, binds the Inbox to the selected environment and writes the combined fingerprint to a new manifest. The handler serves the two Inbox assets with `no-store`, `nosniff` and a CSP that pins the stylesheet and script path. All existing API and native association requests remain with Valence. The build is local. Match the deployed fingerprint, custom origin, ingress headers and actual Bun runtime before treating a release as verified.
+
+This Inbox enrolls an invited passkey, signs in to a Valence member session, reads the presenters assigned to the session and signs out. In Limits, an invited member can review and sign their initial mandate. The browser confirms the recorded terms with an authenticated read. Valence requires the household and mandate binding before it accepts decisions. The onboarding server candidate creates that binding when a newly invited ordinary member signs the original mandate from first sign-in. Existing and imported mandates still need their established binding procedure. Presenter access still comes from the member’s invitation and server grants. Digital offers with a signed, bound mandate and a carriage quote can be kept for self or declined. With the Valence withdrawal discovery route, a member who signs in with the original passkey can withdraw the current eligible decision from a fresh tab. For an eligible physical delivery, the member can review the collection record, dispute used or missing goods, and approve the goods charge. The review shows carriage separately. The browser verifies the frozen review before and after passkey confirmation. The Inbox saves an unresolved submission’s operation ID, type and review or outcome digests in local browser storage before sending it. The same passkey can check its result from a fresh tab in that browser. Submitting requires browser storage and cross-tab locking. The browser removes the reference when it confirms the result or cancellation. Clearing browser data removes the reference. The build uses the `production` Valence environment by default. Set `ATARASY_MEMBER_WEB_ENVIRONMENT` for a controlled deployment with another environment name. The browser clears the session from page memory on exit. Existing reference households need an authorised account migration before using this Inbox for their existing records.
+
+## Running the synthetic reference Hub
 
 ```
-VALENCE_ENGINE_URL=http://localhost:8787 VALENCE_PRESENTERS=reference-merchant bun run src/server.ts
+ATARASY_SYNTHETIC_REFERENCE=1 VALENCE_ENGINE_URL=http://localhost:8787 VALENCE_PRESENTERS=reference-merchant bun run src/server.ts
 ```
 
 | Variable | What |
 |---|---|
-| `VALENCE_ENGINE_URL` | the engine this hub asks for offers and sends decisions to |
+| `ATARASY_SYNTHETIC_REFERENCE` | set to `1` for the synthetic reference hub |
+| `VALENCE_ENGINE_URL` | a loopback HTTP or HTTPS engine containing only synthetic data |
+| `VALENCE_REFERENCE_TOKEN` | the same 64-character lowercase hexadecimal token for the engine, Hub and sample publisher. Supply it as a server-side environment variable |
+| `ATARASY_LISTEN_HOST` | defaults to `127.0.0.1`; set to `::1` for IPv6 loopback |
 | `VALENCE_PRESENTERS` | the presenters it asks, comma separated. Clause 8: an engine lists offers per presenter and never a household's union, so the union is made here, on the person's side. A deployment reads these from the registry (§17); the reference is told them |
 | `PORT` | default 8790 |
 
@@ -41,13 +62,21 @@ Open the page, name a household, create a passkey. The page then shows the two r
 
 ## Running it locally (OPS-01)
 
+The reference hub requires a loopback listener and upstream. Keep its engine on synthetic data, and run the hub directly from the browser without a reverse proxy or tunnel. A publicly reachable member deployment requires gateway and engine authorisation for member-specific resources.
+
 The member track with no production account: no Stripe, no WorkOS, no `api-dev`. The engine runs in memory and this hub runs on `localhost`; nothing here reads the Vox workbench or the member API (see the last paragraph below).
 
-Pin Bun to 1.2.19 (`bun --version`) in every repository — [`atarasy/valence`](https://github.com/atarasy/valence), `atarasy/atarasy` (this one), [`atarasy/ataraxia`](https://github.com/atarasy/ataraxia) and [`VoxTechnologies/vox`](https://github.com/VoxTechnologies/vox) (private) — and use `bun install --frozen-lockfile` in each package that has a committed lockfile: a newer Bun rewrites `bun.lock`, which is a change to the repository and not one to commit. `valence/engine` has no committed lockfile (its own README says so); use plain `bun install` there.
+Use Bun 1.4.5 or newer for Atarasy. The hub checks this minimum at startup. Use `bun install --frozen-lockfile` in Atarasy and follow the sibling repositories' own runtime and install requirements.
 
-On a machine with no Bun installed, `curl -fsSL https://bun.sh/install.sh | bash -s -- bun-v1.2.19` installs that version directly. On a machine that already has a different Bun on `PATH`, that installer replaces it; instead download the release zip for the platform from the [bun-v1.2.19 release](https://github.com/oven-sh/bun/releases/tag/bun-v1.2.19) (`bun-darwin-aarch64.zip`, `bun-darwin-x64.zip` or `bun-linux-x64.zip`), unpack it into a directory such as `.bun-1.2.19`, and put that directory first on `PATH`, leaving the machine's own Bun untouched.
+Download the archive for your platform from a [Bun security release](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5), verify its published checksum and place the extracted binary on your PATH.
 
 Clone the four repositories side by side in one parent directory of your choosing (for example `~/Documents/GitHub`, or a fresh directory made for a walkthrough); each checkout keeps its own repository's name (`valence`, `atarasy`, `ataraxia`, `vox`). This repository's `bun test` looks for the engine at `../valence/engine` unless `VALENCE_ENGINE_DIR` says otherwise.
+
+Generate a fresh token for the scratch environment. Use the same value in the three server-side commands that follow. Launching the engine and Hub as child processes of the shell holding this variable lets both inherit it.
+
+```
+export VALENCE_REFERENCE_TOKEN="$(openssl rand -hex 32)"
+```
 
 Start the engine, from the `valence` checkout's `engine/`:
 
@@ -60,7 +89,7 @@ VALENCE_EXPLORATION_RATE=0.2 VALENCE_RECOVERY_GRACE_DAYS=3 VALENCE_RP_ID=localho
 
 ```
 bun install --frozen-lockfile
-VALENCE_ENGINE_URL=http://localhost:8787 VALENCE_PRESENTERS=sample-presenter bun run src/server.ts
+ATARASY_SYNTHETIC_REFERENCE=1 VALENCE_ENGINE_URL=http://localhost:8787 VALENCE_PRESENTERS=sample-presenter bun run src/server.ts
 ```
 
 Open `http://localhost:8790`, name a household and create a passkey (a platform authenticator such as Touch ID; a person has to be at the device for this step). The page then shows the household id. With both running, put a sample offer in front of that household:

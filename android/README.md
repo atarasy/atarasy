@@ -4,6 +4,8 @@ This is the Kotlin and Jetpack Compose implementation boundary for Android. It c
 
 The HTTP boundary uses only the configured HTTPS origin, refuses redirects, does not install a cookie handler, bounds request and response bytes, requires `Cache-Control: no-store`, and checks the exact session response schema. Bearer state is cleared from memory when the activity stops. The on-disk session is AES-256-GCM encrypted with authenticated environment and household scope using a non-exportable, unlocked-device-only Android Keystore key. App backup and device transfer are disabled. A missing/replaced key, scope swap, truncation or changed ciphertext fails closed.
 
+On Android 12–14, keep a secure screen lock configured. Removing it can delete the installation key, and some biometric unlocks may require a PIN, pattern or password before the key is available again. Configure and verify private-node recovery before removing the screen lock. [Android Keystore unlocked-device requirements](https://developer.android.com/reference/android/security/keystore/KeyGenParameterSpec.Builder#setUnlockedDeviceRequired(boolean))
+
 After sign-in, the app opens on Inbox, which reads each presenter owned by the authenticated session with at most four requests in flight and lists every arrival, box and digital proposal alike, newest first across every presenter, split into "At home" and "Proposals" and never grouped by presenter or by session order (`MemberInboxRules.kt`, a direct port of the iOS rebuild's own rules, clause 14 and vault `04b` §1b.2). A row's title prefers the catalogue's own display name and variant (catalogue revision 3, D-1) over the bare product reference, falling back to the reference only where the catalogue gave neither. List and detail responses use exact schemas and reject unknown or missing fields, unsafe numbers, invalid protocol states, duplicate candidates, and any household, presenter, or offer scope mismatch. Leaving the app clears the rendered private state as well as the in-memory bearer authority.
 
 Opening an offer also reads its server review. Digital approvals are checked against the displayed candidates, alternatives, exclusions, mandate terms, and disclosures. Physical statements recompute line amounts and the canonical challenge from the selected goods; settled boxes validate their receipt totals and signing scope. A review failure never supplies a decision or payment authority. A digital decision or box statement result now shows what was signed, kept lines and the total, goods, delivery and any disputed amount, under a Done button, rather than jumping back to Inbox with only a confirmation string (#47); Done reloads the same offer rather than clearing the whole list, and signing an unsigned mandate version refreshes Inbox, since that is what lets a presenter deliver its held-back offer.
@@ -22,22 +24,40 @@ After sign-in, the app opens the authenticated blind private node before enablin
 
 Recovery uses the same replicated two-of-three share layout as iOS: device `(A,B)`, recoverer `(B,C)`, host `(C,A)`, with `C = key xor A xor B`. Any distinct pair reconstructs only after its overlap matches. Recoverer packets use ephemeral P-256 ECDH, HKDF-SHA256 and AES-256-GCM bound to the exact owner, recoverer, purpose, reference and epoch. Agreement/requester keys and device shares are wrapped under the installation key. Setup requires the independently delivered `atarasyRecoveryNoticeChannel` Gradle property; request, recoverer approval and completed-key installation remain available from the Recovery screen while the private node is recovery-required.
 
-A host move is exposed only when `atarasyMoveTargetName` and `atarasyMoveTargetOrigin` identify a different trusted environment. The app signs into the target first, re-encrypts every private record under target AAD, imports and reads back the receipt, compares offers, settlements and permissions, and obtains a target-origin attestation. Source retirement stays a separate final signed action.
+Enter the helper fingerprint at setup, when starting lost-device recovery and before installing a recovered key. The replacement device compares it with the current recovery policy and checks that the completed request matches that policy and its own requester key. Approving a request requires the replacement-device fingerprint shared directly by the owner. Both fingerprints come from keys held on the originating device. Confirm them in person or over a contact channel you already trust, independently of the recovery host.
+
+
+A host move is exposed only when `atarasyMoveTargetName` and `atarasyMoveTargetOrigin` identify a different trusted relying-party host. The release app refuses the development host as a move target. The app signs into the target first, re-encrypts every private record under target AAD, forwards the source proof with the recovery-free archive, and obtains the target proof over the import receipt. The app reads back the imported records and compares offers, settlements and permissions. Source retirement stays a separate final signed action. Valence suspends host moves in its checked-in hosted deployment entry.
+
+Once the configured member origin supports the reviewed version 2 deletion protocol, build with `-PatarasyLeaveConfirmation=true` to keep a device-only encrypted confirmation reference before submitting a signed deletion. A later launch or account check can confirm a committed deletion with the same host without restoring the revoked session. Expiry, missing results and invalid responses leave the outcome unknown. The default uses the existing version 1 protocol for hosts that have yet to deploy version 2.
 
 Protected refresh uses an FCM data-only message containing only `profile=atarasy.member-refresh-hint.1`. Firebase options are supplied through `atarasyFirebaseAppId`, `atarasyFirebaseApiKey`, `atarasyFirebaseSenderId`, and `atarasyFirebaseProjectId`. After sign-in the app registers its Firebase Installation ID with Valence. A valid hint received in the foreground discards retained detail/review state and rereads the configured presenter sources; the messaging service never opens the bearer, private node, or offers in the background.
 
-The development build deliberately has no Android passkey release identity. A usable ceremony requires all of the following to agree:
+Debug builds use the development member origin. Release packaging requires `atarasyProductionMemberOrigin` to name an approved HTTPS member origin on a different relying-party host. The app validates the origin again before starting member services. The release origin and signing certificate must be approved together. A usable ceremony requires all of the following to agree:
 
 - a reviewed release signing certificate;
 - its `android:apk-key-hash:<base64url SHA-256 certificate digest>` in Valence `androidAppOrigins`;
 - `delegate_permission/common.get_login_creds` Digital Asset Links statements for `dev.atarasy.prototype` and the release certificate on every relying-party host;
 - a release-signed physical phone and tablet acceptance run.
 
+Check the exact signed APK distributed to members against the reviewed Valence configuration and a complete offline copy of the relying party's Digital Asset Links statements. For Play builds, use the APK carrying the app signing certificate. Supply its approved SHA-256 certificate fingerprint separately from the APK.
+
+```sh
+python3 android/verify-release.py --apk /path/to/app.apk --build-tools /path/to/android/sdk/build-tools/35.0.0 \
+  --config /path/to/valence-config.json --assetlinks /path/to/assetlinks.json \
+  --certificate-sha256 "$APPROVED_SIGNING_CERT_SHA256"
+```
+
+For an APK with a move target, build it with `-PatarasyFencedHostMove=true` and add `--move-config` and `--move-assetlinks` for that relying party. Verify that both hosts support the fenced protocol before enabling it. Release packaging and the verifier both reject a move target using the legacy protocol. When the approved APK enables confirmed account deletion, add `--expect-leave-confirmation` and verify that the deployed host supports it. Record the APK SHA-256 and the feature settings shown by the verifier. The offline check verifies the supplied files. Keep evidence of the live HTTPS association and complete physical-device acceptance for each released signing and RP configuration. [APK signature verification](https://developer.android.com/tools/apksigner) [Digital Asset Links for Credential Manager](https://developer.android.com/identity/credential-manager/prerequisites)
+
 Build and test with JDK 17 (`JAVA_HOME=/opt/homebrew/opt/openjdk@17` on this project's Mac) and a `local.properties` naming the local Android SDK; it is gitignored, so each machine writes its own:
 
 ```sh
-JAVA_HOME=/opt/homebrew/opt/openjdk@17 ./gradlew testDebugUnitTest assembleDebug lintDebug assembleRelease
+JAVA_HOME=/opt/homebrew/opt/openjdk@17 ./gradlew testDebugUnitTest assembleDebug lintDebug
+JAVA_HOME=/opt/homebrew/opt/openjdk@17 ./gradlew assembleRelease -PatarasyProductionMemberOrigin="$ATARASY_PRODUCTION_MEMBER_ORIGIN"
 ```
+
+The app’s debug, release, JVM test and debug instrumentation compile and runtime classpaths are pinned in `app/gradle.lockfile`. When intentionally changing their dependencies, run `./gradlew :app:dependencies --write-locks`, review the lock diff, and rebuild the affected variants. `--write-locks` is for reviewed dependency updates. Normal builds enforce the committed versions.
 
 The 2026-09-23 rebuild (#42, #47) is measured this way, 138 unit tests passing; it has not been run on an Android emulator or a device.
 

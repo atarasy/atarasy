@@ -136,13 +136,17 @@ class EncryptedFileMemberOperationStore(
     }
 
     override fun removeAll(household: String) = synchronized(lock) {
-        val files = directory.listFiles { file -> file.isFile && file.extension == "operation" } ?: emptyArray()
+        val files = directory.listFiles { file -> file.isFile && file.extension == "operation" } ?: throw MemberFailure.Storage
+        var complete = true
         for (file in files) {
-            // A file this installation's key cannot open is left alone: it belongs to
-            // no household this device can name.
-            val handle = runCatching { read(file.nameWithoutExtension) }.getOrNull() ?: continue
-            if (handle.household == household) file.delete()
+            // Do not remove a file whose account scope cannot be established.
+            val handle = try { read(file.nameWithoutExtension) } catch (_: Exception) {
+                complete = false
+                continue
+            }
+            if (handle?.household == household && !file.delete() && file.exists()) complete = false
         }
+        if (!complete) throw MemberFailure.Storage
     }
 
     private fun read(id: String): MemberOperationHandle? {

@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import AtarasyCore
 
@@ -62,6 +63,10 @@ struct MemberEntryView: View {
                     Button { showingInvitation.toggle() } label: { Text("I have an invitation").frame(maxWidth: .infinity) }
                         .buttonStyle(.bordered).controlSize(.large)
                         .accessibilityIdentifier("memberShowInvitation")
+                }
+                if let hostMove = account.hostMove, hostMove.canResume {
+                    NavigationLink("Resume pending move") { MemberHostMoveView(model: hostMove) }
+                        .accessibilityIdentifier("memberResumeHostMove")
                 }
                 if showingInvitation {
                     MemberCard {

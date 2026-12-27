@@ -25,7 +25,8 @@ sealed interface PasskeyResult {
 value class ServerCeremonyJson private constructor(val exact: String) {
     companion object {
         fun from(value: String): ServerCeremonyJson {
-            require(value.isNotEmpty() && value.toByteArray(Charsets.UTF_8).size <= 1_048_576)
+            require(value.length <= 1_048_576 && value.toByteArray(Charsets.UTF_8).size <= 1_048_576)
+            require(MemberAuthenticationWire.isUnambiguousObject(value))
             return ServerCeremonyJson(value)
         }
     }

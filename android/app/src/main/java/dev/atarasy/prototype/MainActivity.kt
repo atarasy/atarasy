@@ -10,6 +10,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.clickable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -59,6 +60,9 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.Flow
@@ -89,14 +93,20 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val environment = MemberEnvironment.development
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        val environment = if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+            MemberEnvironment.development
+        } else {
+            val origin = getString(R.string.atarasy_production_member_origin)
+            runCatching { MemberEnvironment.production(origin) }.getOrNull() ?: run {
+                setContent { MaterialTheme { Text(stringResource(R.string.account_release_origin_unavailable), modifier = Modifier.padding(24.dp)) } }
+                return
+            }
+        }
         val sessionDirectory = File(noBackupFilesDir, "member-sessions")
         val installationCipher = AndroidInstallationCipher()
-        memberSessions = MemberSessionClient(
-            environment,
-            UrlConnectionMemberHttpTransport(environment),
-            EncryptedFileSessionVault(sessionDirectory, installationCipher),
-        )
+        val sessionVault = EncryptedFileSessionVault(sessionDirectory, installationCipher)
+        memberSessions = MemberSessionClient(environment, UrlConnectionMemberHttpTransport(environment), sessionVault)
         passkeys = PasskeyCeremonies(CredentialManagerGateway(this))
         authentication = MemberAuthenticationFlow(memberSessions, passkeys)
         offers = MemberOffers(memberSessions)
@@ -133,27 +143,32 @@ class MainActivity : ComponentActivity() {
         )
         androidRefresh = MemberAndroidRefresh(memberSessions, FirebaseRefreshRegistrationProvider(this))
         leaveService = MemberLeaveService(environment, memberSessions, acceptedOrigins = AndroidSigningOrigins.current(this))
-        leaveFlow = MemberLeaveFlow(leaveService, memberSessions, privateNode, passkeys, operationStore)
+        leaveFlow = MemberLeaveFlow(
+            leaveService, memberSessions, privateNode, passkeys, operationStore, recoveryFlow::forget, sessionVault, environment,
+            confirmAfterRestart = resources.getBoolean(R.bool.atarasy_leave_confirmation),
+        )
+        lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) { leaveFlow.retryPendingCleanup() }
         val moveTarget = runCatching {
             val name = getString(R.string.atarasy_move_target_name).trim(); val origin = getString(R.string.atarasy_move_target_origin).trim()
-            if (name.isEmpty() || origin.isEmpty()) null else MemberEnvironment.create(name, origin)
-        }.getOrNull()?.takeIf { it.origin != environment.origin }
+            if (name.isEmpty() || origin.isEmpty()) null else environment.moveTarget(name, origin)
+        }.getOrNull()
         if (moveTarget != null) {
-            val targetSessions = MemberSessionClient(moveTarget, UrlConnectionMemberHttpTransport(moveTarget), EncryptedFileSessionVault(sessionDirectory, installationCipher))
+            val durableMove = resources.getBoolean(R.bool.atarasy_fenced_host_move)
+            val targetSessions = MemberSessionClient(moveTarget, UrlConnectionMemberHttpTransport(moveTarget), TransientMemberSessionVault)
             val targetNode = MemberPrivateNode(moveTarget, MemberPrivateNodeRemote(targetSessions), EncryptedFilePrivateNodeKeyVault(File(noBackupFilesDir, "member-private-node-key"), installationCipher))
             hostMoveFlow = MemberHostMoveFlow(
                 moveTarget,
-                MemberHostMoveService(environment, memberSessions, acceptedOrigins = AndroidSigningOrigins.current(this)),
-                MemberHostMoveService(moveTarget, targetSessions, acceptedOrigins = AndroidSigningOrigins.current(this)),
+                MemberHostMoveService(environment, memberSessions, acceptedOrigins = AndroidSigningOrigins.current(this), fencedHostMove = durableMove),
+                MemberHostMoveService(moveTarget, targetSessions, acceptedOrigins = AndroidSigningOrigins.current(this), fencedHostMove = durableMove),
                 targetSessions, privateNode, targetNode,
                 offers, MemberOffers(targetSessions), reviews, MemberReviews(targetSessions), permissions, MemberPermissions(targetSessions), passkeys,
+                journal = sessionVault.takeIf { durableMove },
             )
         }
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setContent {
             AtarasyApp(
-                onSignIn = authentication::signIn,
-                onRegister = authentication::register,
+                onSignIn = { leaveFlow.authenticateIfClean(authentication::signIn) },
+                onRegister = { invitation -> leaveFlow.authenticateIfClean { authentication.register(invitation) } },
                 onLoadOffers = offers::listAll,
                 onLoadDetail = offers::detail,
                 onLoadReview = reviews::load,
@@ -178,14 +193,26 @@ class MainActivity : ComponentActivity() {
                 onApproveMandateChange = dialsFlow::approve,
                 onCancelMandateChange = dials::cancel,
                 onOpenPrivateNode = privateNode::open,
+                onSignOut = { info ->
+                    supervisorScope {
+                        val revoke = async(start = CoroutineStart.UNDISPATCHED) { memberSessions.logout(info) }
+                        lockPrivateNodes()
+                        revoke.await()
+                    }
+                },
                 recoveryCanConfigure = recoveryFlow.noticeChannel != null,
                 onLoadRecovery = recoveryFlow::refresh,
                 onRegisterRecoveryKey = recoveryFlow::registerRecoveryKey,
                 onConfigureRecovery = recoveryFlow::configure,
                 onBeginRecovery = recoveryFlow::beginLostDeviceRecovery,
                 onApproveRecovery = recoveryFlow::approve,
+                onCancelRecovery = recoveryFlow::cancel,
                 onFinishRecovery = recoveryFlow::finish,
                 hostMoveAvailable = hostMoveFlow != null,
+                hostMoveCanResume = { hostMoveFlow?.canResume == true },
+                hostMoveCanStart = { hostMoveFlow?.canStart == true },
+                onCloseHostMove = { lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) { hostMoveFlow?.pause() } },
+                onResumeHostMove = { cancel -> hostMoveFlow?.resume(cancel) ?: MemberHostMoveState(MemberHostMovePhase.UNRESOLVED) },
                 onSetHostMoveSession = { hostMoveFlow?.setSession(it); leaveFlow.setSession(it) },
                 onPrepareHostMove = { hostMoveFlow?.prepare() ?: MemberHostMoveState(MemberHostMovePhase.SOURCE_RETAINED, "No trusted target host is configured.") },
                 onRetireSourceHost = { hostMoveFlow?.retireSource() ?: MemberHostMoveState(MemberHostMovePhase.UNRESOLVED, "Source retirement is unavailable.") },
@@ -199,8 +226,20 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) { hostMoveFlow?.lock(); privateNode.lock(); memberSessions.lockLocalAccess() }
+        if (::memberSessions.isInitialized) {
+            lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                memberSessions.lockLocalAccess()
+                lockPrivateNodes()
+            }
+        }
         super.onStop()
+    }
+
+    private suspend fun lockPrivateNodes() {
+        coroutineScope {
+            launch(start = CoroutineStart.UNDISPATCHED) { privateNode.lock() }
+            hostMoveFlow?.lock()
+        }
     }
 }
 
@@ -237,19 +276,25 @@ fun AtarasyApp(
     onPrepareMandateSignature: suspend (String) -> PreparedMemberMandateChange = { throw MemberFailure.Unavailable },
     onApproveMandateChange: suspend (PreparedMemberMandateChange) -> MemberDialsActionResult = { MemberDialsActionResult.Failed(MemberFailure.Unavailable) },
     onCancelMandateChange: suspend (String) -> MemberMandateChange = { throw MemberFailure.Unavailable },
+    onSignOut: suspend (MemberSessionInfo) -> Boolean = { false },
     onOpenPrivateNode: suspend (MemberSessionInfo) -> MemberPrivateNodeState = { MemberPrivateNodeState.LOCKED },
     recoveryCanConfigure: Boolean = false,
-    onLoadRecovery: suspend () -> MemberRecoverySnapshot = { throw MemberFailure.Unavailable },
+    onLoadRecovery: suspend (MemberSessionInfo) -> MemberRecoverySnapshot = { throw MemberFailure.Unavailable },
     onRegisterRecoveryKey: suspend (MemberSessionInfo) -> MemberRecoveryActionResult = { MemberRecoveryActionResult.Failed(MemberFailure.Unavailable) },
-    onConfigureRecovery: suspend (MemberSessionInfo, String) -> MemberRecoveryActionResult = { _, _ -> MemberRecoveryActionResult.Failed(MemberFailure.Unavailable) },
-    onBeginRecovery: suspend (MemberSessionInfo) -> MemberRecoveryActionResult = { MemberRecoveryActionResult.Failed(MemberFailure.Unavailable) },
-    onApproveRecovery: suspend (MemberSessionInfo, MemberRecoveryRequest) -> MemberRecoveryActionResult = { _, _ -> MemberRecoveryActionResult.Failed(MemberFailure.Unavailable) },
-    onFinishRecovery: suspend (MemberSessionInfo, MemberRecoveryRequest) -> MemberRecoveryActionResult = { _, _ -> MemberRecoveryActionResult.Failed(MemberFailure.Unavailable) },
+    onConfigureRecovery: suspend (MemberSessionInfo, String, String) -> MemberRecoveryActionResult = { _, _, _ -> MemberRecoveryActionResult.Failed(MemberFailure.Unavailable) },
+    onBeginRecovery: suspend (MemberSessionInfo, String) -> MemberRecoveryActionResult = { _, _ -> MemberRecoveryActionResult.Failed(MemberFailure.Unavailable) },
+    onApproveRecovery: suspend (MemberSessionInfo, MemberRecoveryRequest, String) -> MemberRecoveryActionResult = { _, _, _ -> MemberRecoveryActionResult.Failed(MemberFailure.Unavailable) },
+    onCancelRecovery: suspend (MemberSessionInfo, MemberRecoveryRequest) -> MemberRecoveryActionResult = { _, _ -> MemberRecoveryActionResult.Failed(MemberFailure.Unavailable) },
+    onFinishRecovery: suspend (MemberSessionInfo, MemberRecoveryRequest, String) -> MemberRecoveryActionResult = { _, _, _ -> MemberRecoveryActionResult.Failed(MemberFailure.Unavailable) },
     hostMoveAvailable: Boolean = false,
+    hostMoveCanResume: () -> Boolean = { false },
+    hostMoveCanStart: () -> Boolean = { true },
+    onCloseHostMove: () -> Unit = {},
+    onResumeHostMove: suspend (Boolean) -> MemberHostMoveState = { MemberHostMoveState(MemberHostMovePhase.UNRESOLVED) },
     onSetHostMoveSession: (MemberSessionInfo?) -> Unit = {},
     onPrepareHostMove: suspend () -> MemberHostMoveState = { MemberHostMoveState(MemberHostMovePhase.SOURCE_RETAINED) },
     onRetireSourceHost: suspend () -> MemberHostMoveState = { MemberHostMoveState(MemberHostMovePhase.UNRESOLVED) },
-    onRegisterRefresh: suspend () -> MemberAndroidRefreshSubscription = { throw MemberFailure.Unavailable },
+    onRegisterRefresh: suspend (MemberSessionInfo) -> MemberAndroidRefreshSubscription = { throw MemberFailure.Unavailable },
     refreshEvents: Flow<Unit> = emptyFlow(),
     onRefreshLeaveStatus: suspend () -> MemberLeaveState = { MemberLeaveState() },
     onDeleteAccount: suspend () -> MemberLeaveState = { MemberLeaveState() },
@@ -272,26 +317,71 @@ fun AtarasyApp(
     var privateNodeNotice by remember { mutableStateOf(PrivateNodeNotice.NONE) }
     var privateNodeBusy by remember { mutableStateOf(false) }
     var refreshNotice by remember { mutableStateOf("") }
+    var signOutInProgress by remember { mutableStateOf(false) }
+    var signOutNotice by remember { mutableStateOf<Int?>(null) }
+    var deletionNotice by remember { mutableStateOf("") }
+    var accountGeneration by remember { mutableStateOf(0L) }
     var hintedRefresh by remember { mutableStateOf(false) }
     val accessSession = session?.takeIf { privateNodeState == MemberPrivateNodeState.READY }
     val privateNodeScope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    fun signOut() {
+        val current = session ?: return
+        accountGeneration++
+        signOutInProgress = true
+        signOutNotice = null
+        session = null
+        privateNodeState = MemberPrivateNodeState.LOCKED
+        privateNodeNotice = PrivateNodeNotice.NONE
+        offers = null
+        selectedOffer = null
+        detail = null
+        review = null
+        refreshNotice = ""
+        onSetHostMoveSession(null)
+        selectedSection = "Account"
+        accountSection = "Home"
+        privateNodeScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                if (!onSignOut(current)) signOutNotice = R.string.account_logout_remote_unconfirmed
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (_: MemberFailure.Storage) {
+                signOutNotice = R.string.account_logout_storage_unconfirmed
+            } catch (_: Exception) {
+                signOutNotice = R.string.account_logout_remote_unconfirmed
+            } finally {
+                signOutInProgress = false
+            }
+        }
+    }
     // The private node's own equivalent of iOS `MemberAccount.openPrivateNode`: distinguishes a
     // key mismatch (#41, `MemberFailure.KeyMismatch`) from any other, retryable failure, and
     // records which message the locked screen should show.
-    suspend fun openPrivateNodeAttempt(info: MemberSessionInfo): MemberPrivateNodeState = try {
-        val result = onOpenPrivateNode(info)
-        privateNodeNotice = if (result == MemberPrivateNodeState.RECOVERY_REQUIRED) PrivateNodeNotice.RECOVERY_REQUIRED else PrivateNodeNotice.NONE
-        result
-    } catch (failure: Exception) {
-        if (failure is CancellationException) throw failure
-        privateNodeNotice = if (failure is MemberFailure.KeyMismatch) PrivateNodeNotice.KEY_MISMATCH else PrivateNodeNotice.TRANSIENT_FAILURE
-        MemberPrivateNodeState.LOCKED
+    suspend fun openPrivateNodeAttempt(info: MemberSessionInfo): MemberPrivateNodeState {
+        val started = accountGeneration
+        return try {
+            val result = onOpenPrivateNode(info)
+            if (started == accountGeneration) {
+                privateNodeNotice = if (result == MemberPrivateNodeState.RECOVERY_REQUIRED) PrivateNodeNotice.RECOVERY_REQUIRED else PrivateNodeNotice.NONE
+            }
+            result
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            if (started == accountGeneration) {
+                privateNodeNotice = if (failure is MemberFailure.KeyMismatch) PrivateNodeNotice.KEY_MISMATCH else PrivateNodeNotice.TRANSIENT_FAILURE
+            }
+            MemberPrivateNodeState.LOCKED
+        }
     }
-    val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
+                accountGeneration++
                 session = null; privateNodeState = MemberPrivateNodeState.LOCKED; privateNodeNotice = PrivateNodeNotice.NONE; offers = null; sourcesIncomplete = false; selectedOffer = null; detail = null; review = null
+                refreshNotice = ""
+                selectedSection = "Account"
+                accountSection = "Home"
                 onSetHostMoveSession(null)
             }
         }
@@ -366,13 +456,26 @@ fun AtarasyApp(
                                     val current = session
                                     if (current != null) {
                                         privateNodeBusy = true
-                                        privateNodeScope.launch { privateNodeState = openPrivateNodeAttempt(current); privateNodeBusy = false }
+                                        val started = accountGeneration
+                                        privateNodeScope.launch {
+                                            try {
+                                                val state = openPrivateNodeAttempt(current)
+                                                if (started == accountGeneration && session == current) privateNodeState = state
+                                            } finally {
+                                                privateNodeBusy = false
+                                            }
+                                        }
                                     }
                                 }) { Text(stringResource(R.string.private_node_try_again)) }
                             }
                         }
                     }
                     if (refreshNotice.isNotEmpty()) MemberCard("Updates", refreshNotice)
+                    signOutNotice?.let { Text(stringResource(it)) }
+                    if (deletionNotice.isNotEmpty()) Text(deletionNotice)
+                    if (session == null && hostMoveCanResume()) {
+                        MemberHostMoveCard(null, hostMoveCanResume, hostMoveCanStart, onPrepareHostMove, onRetireSourceHost, onResumeHostMove, onCloseHostMove)
+                    }
                     if (session != null) {
                         // Three destinations (vault `80` §6.1): Inbox, Limits, Account. A result is
                         // reached from its offer or from Account, never from a fourth top-level list.
@@ -392,17 +495,35 @@ fun AtarasyApp(
                         )
                     } else if (selectedSection == "Account") {
                         when {
+                            signOutInProgress -> Text(stringResource(R.string.account_logout_pending))
                             session == null -> MemberAccountCard(
                                 onSignIn = onSignIn,
                                 onRegister = onRegister,
                                 onSignedIn = { info ->
-                                    session = info; privateNodeState = openPrivateNodeAttempt(info)
+                                    if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                                        return@MemberAccountCard null
+                                    }
+                                    val started = accountGeneration
+                                    val nodeState = openPrivateNodeAttempt(info)
+                                    if (started != accountGeneration) return@MemberAccountCard null
+                                    signOutNotice = null
+                                    deletionNotice = ""
+                                    session = info
+                                    privateNodeState = nodeState
                                     onSetHostMoveSession(info)
-                                    refreshNotice = try {
-                                        onRegisterRefresh(); "Private update notifications are enabled. Notifications contain no proposal details."
-                                    } catch (_: Exception) { "Update notifications are unavailable. Foreground refresh remains available." }
                                     selectedSection = "Inbox"
-                                    privateNodeState
+                                    privateNodeScope.launch {
+                                        val notice = try {
+                                            onRegisterRefresh(info)
+                                            "Private update notifications are enabled. Notifications contain no proposal details."
+                                        } catch (failure: CancellationException) {
+                                            throw failure
+                                        } catch (_: Exception) {
+                                            "Update notifications are unavailable. Foreground refresh remains available."
+                                        }
+                                        if (started == accountGeneration && session == info) refreshNotice = notice
+                                    }
+                                    nodeState
                                 },
                             )
                             accountSection == "Saved" -> MemberAccountSubScreen(title = stringResource(R.string.account_my_records), onBack = { accountSection = "Home" }) {
@@ -414,37 +535,46 @@ fun AtarasyApp(
                             accountSection == "Recovery" -> MemberAccountSubScreen(title = stringResource(R.string.account_recovery), onBack = { accountSection = "Home" }) {
                                 MemberRecoveryCard(
                                     session, privateNodeState, recoveryCanConfigure, onLoadRecovery, onRegisterRecoveryKey, onConfigureRecovery,
-                                    onBeginRecovery, onApproveRecovery,
-                                    onFinish = { info, request -> onFinishRecovery(info, request).also { if (it is MemberRecoveryActionResult.Completed) privateNodeState = MemberPrivateNodeState.READY } },
+                                    onBeginRecovery, onApproveRecovery, onCancelRecovery,
+                                    onFinish = { info, request, fingerprint -> onFinishRecovery(info, request, fingerprint).also { if (it is MemberRecoveryActionResult.Completed && session == info) privateNodeState = MemberPrivateNodeState.READY } },
                                 )
                             }
                             accountSection == "MoveHost" -> MemberAccountSubScreen(title = stringResource(R.string.account_move_host), onBack = { accountSection = "Home" }) {
+                                fun reconcileMove(result: MemberHostMoveState): MemberHostMoveState {
+                                    if (result.phase == MemberHostMovePhase.COMPLETED) {
+                                        session = null
+                                        privateNodeState = MemberPrivateNodeState.LOCKED
+                                        privateNodeNotice = PrivateNodeNotice.NONE
+                                        onSetHostMoveSession(null)
+                                        accountSection = "Home"
+                                    }
+                                    return result
+                                }
                                 MemberHostMoveCard(
-                                    accessSession, onPrepareHostMove,
-                                    onRetire = {
-                                        onRetireSourceHost().also {
-                                            if (it.phase == MemberHostMovePhase.COMPLETED) {
-                                                session = null; privateNodeState = MemberPrivateNodeState.LOCKED; privateNodeNotice = PrivateNodeNotice.NONE; onSetHostMoveSession(null); accountSection = "Home"
-                                            }
-                                        }
-                                    },
+                                    accessSession, hostMoveCanResume, hostMoveCanStart, onPrepareHostMove,
+                                    onRetire = { reconcileMove(onRetireSourceHost()) },
+                                    onResume = { cancel -> reconcileMove(onResumeHostMove(cancel)) },
+                                    onExit = onCloseHostMove,
+                                    allowCancel = session != null,
                                 )
                             }
                             accountSection == "Delete" -> MemberAccountSubScreen(title = stringResource(R.string.account_delete_account), onBack = { accountSection = "Home" }) {
-                                // Deletion never touches the private node except locking it on
-                                // success (`MemberLeaveFlow.deleteAccount`), so it stays reachable
-                                // while the node is locked or needs recovery (#41): the way out a
-                                // locked screen must keep.
+                                // Account deletion must remain available when private records are locked.
+                                fun applyLeaveResult(state: MemberLeaveState): MemberLeaveState {
+                                    if (state.phase == MemberLeavePhase.DONE && session?.household == state.confirmedHousehold) {
+                                        deletionNotice = state.notice
+                                        session = null
+                                        privateNodeState = MemberPrivateNodeState.LOCKED
+                                        privateNodeNotice = PrivateNodeNotice.NONE
+                                        onSetHostMoveSession(null)
+                                        accountSection = "Home"
+                                    }
+                                    return state
+                                }
                                 MemberLeaveCard(
                                     session,
-                                    onRefreshStatus = onRefreshLeaveStatus,
-                                    onDeleteAccount = {
-                                        onDeleteAccount().also {
-                                            if (it.phase == MemberLeavePhase.DONE) {
-                                                session = null; privateNodeState = MemberPrivateNodeState.LOCKED; privateNodeNotice = PrivateNodeNotice.NONE; onSetHostMoveSession(null); accountSection = "Home"
-                                            }
-                                        }
-                                    },
+                                    onRefreshStatus = { applyLeaveResult(onRefreshLeaveStatus()) },
+                                    onDeleteAccount = { applyLeaveResult(onDeleteAccount()) },
                                     onRequestExport = onRequestAccountExport,
                                 )
                             }
@@ -456,9 +586,7 @@ fun AtarasyApp(
                                 onOpenRecovery = { accountSection = "Recovery" },
                                 onOpenMoveHost = if (hostMoveAvailable) ({ accountSection = "MoveHost" }) else null,
                                 onOpenDelete = { accountSection = "Delete" },
-                                onSignOut = {
-                                    session = null; privateNodeState = MemberPrivateNodeState.LOCKED; privateNodeNotice = PrivateNodeNotice.NONE; onSetHostMoveSession(null); selectedSection = "Account"; accountSection = "Home"
-                                },
+                                onSignOut = ::signOut,
                             )
                         }
                     } else {
@@ -494,40 +622,54 @@ fun AtarasyApp(
 @Composable
 private fun MemberHostMoveCard(
     session: MemberSessionInfo?,
+    canResume: () -> Boolean,
+    canStart: () -> Boolean,
     onPrepare: suspend () -> MemberHostMoveState,
     onRetire: suspend () -> MemberHostMoveState,
+    onResume: suspend (Boolean) -> MemberHostMoveState,
+    onExit: () -> Unit,
+    allowCancel: Boolean = false,
 ) {
+    DisposableEffect(Unit) { onDispose(onExit) }
     var state by remember(session) { mutableStateOf(MemberHostMoveState()) }
     var busy by remember(session) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     fun run(action: suspend () -> MemberHostMoveState) {
-        if (busy || session == null) return
+        if (busy) return
         busy = true
         scope.launch {
-            state = try { action() } catch (failure: Exception) {
+            try {
+                state = action()
+            } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
-                state.copy(phase = MemberHostMovePhase.UNRESOLVED, notice = "The host move is unresolved. Source access has not been retired.")
+                state = state.copy(phase = MemberHostMovePhase.UNRESOLVED, notice = "The host move is unresolved. Try again when both hosts are available.")
+            } finally {
+                busy = false
             }
-            busy = false
         }
     }
     when {
-        session == null -> MemberCard("Host move is locked", "Sign in and open the encrypted private records before moving hosts.")
+        session == null && !canResume() && state.notice.isNotEmpty() -> Text(state.notice)
+        session == null && !canResume() -> MemberCard("Host move is locked", "Sign in and open the encrypted private records before moving hosts.")
         else -> Card(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(stringResource(R.string.account_move_host), style = MaterialTheme.typography.titleLarge)
                 Text("Target", fontWeight = FontWeight.SemiBold)
                 Text("The configured target host is trusted by this build. You will sign in there before anything is copied.")
                 Text(memberHostMovePhaseText(state.phase), fontWeight = FontWeight.SemiBold)
-                Text("Coverage", fontWeight = FontWeight.SemiBold)
-                Text(state.coverage.ifEmpty { "Coverage has not been verified on the target host." })
-                state.receipt?.let { Text("Receipt: ${it.archiveDigest}") }
-                Text("Rollback", fontWeight = FontWeight.SemiBold)
-                Text(if (state.phase == MemberHostMovePhase.READY_TO_RETIRE) "The target is verified. Source access remains active until the final signed retirement." else "A failed or interrupted import does not retire source access.")
-                Button(
-                    enabled = !busy && state.phase !in setOf(MemberHostMovePhase.READY_TO_RETIRE, MemberHostMovePhase.RETIRING, MemberHostMovePhase.COMPLETED),
-                    onClick = { run(onPrepare) },
-                ) { Text(if (busy) "Working…" else "Import and verify target") }
+                if (session != null) {
+                    Text("Coverage", fontWeight = FontWeight.SemiBold)
+                    Text(state.coverage.ifEmpty { "Coverage has not been verified on the target host." })
+                    state.receipt?.let { Text("Receipt: ${it.archiveDigest}") }
+                    Button(
+                        enabled = !busy && canStart() && state.phase !in setOf(MemberHostMovePhase.READY_TO_RETIRE, MemberHostMovePhase.RETIRING, MemberHostMovePhase.COMPLETED),
+                        onClick = { run(onPrepare) },
+                    ) { Text(if (busy) "Working…" else "Import and verify target") }
+                }
+                if (canResume() && state.phase != MemberHostMovePhase.READY_TO_RETIRE) {
+                    Button(enabled = !busy, onClick = { run { onResume(false) } }) { Text("Resume pending move") }
+                    if (allowCancel) TextButton(enabled = !busy, onClick = { run { onResume(true) } }) { Text("Cancel pending move") }
+                }
                 if (state.phase == MemberHostMovePhase.READY_TO_RETIRE) {
                     Button(enabled = !busy, onClick = { run(onRetire) }) { Text(if (busy) "Retiring…" else "Retire source host access") }
                 }
@@ -665,24 +807,27 @@ private fun MemberRecoveryCard(
     session: MemberSessionInfo?,
     privateNodeState: MemberPrivateNodeState,
     canConfigure: Boolean,
-    onLoad: suspend () -> MemberRecoverySnapshot,
+    onLoad: suspend (MemberSessionInfo) -> MemberRecoverySnapshot,
     onRegister: suspend (MemberSessionInfo) -> MemberRecoveryActionResult,
-    onConfigure: suspend (MemberSessionInfo, String) -> MemberRecoveryActionResult,
-    onBegin: suspend (MemberSessionInfo) -> MemberRecoveryActionResult,
-    onApprove: suspend (MemberSessionInfo, MemberRecoveryRequest) -> MemberRecoveryActionResult,
-    onFinish: suspend (MemberSessionInfo, MemberRecoveryRequest) -> MemberRecoveryActionResult,
+    onConfigure: suspend (MemberSessionInfo, String, String) -> MemberRecoveryActionResult,
+    onBegin: suspend (MemberSessionInfo, String) -> MemberRecoveryActionResult,
+    onApprove: suspend (MemberSessionInfo, MemberRecoveryRequest, String) -> MemberRecoveryActionResult,
+    onCancel: suspend (MemberSessionInfo, MemberRecoveryRequest) -> MemberRecoveryActionResult,
+    onFinish: suspend (MemberSessionInfo, MemberRecoveryRequest, String) -> MemberRecoveryActionResult,
 ) {
     var snapshot by remember(session) { mutableStateOf<MemberRecoverySnapshot?>(null) }
     var failed by remember(session) { mutableStateOf(false) }
     var busy by remember(session) { mutableStateOf(false) }
     var notice by remember(session) { mutableStateOf("") }
     var recoverer by remember(session) { mutableStateOf("") }
+    var helperFingerprint by remember(session) { mutableStateOf("") }
+    val fingerprintMismatch = stringResource(R.string.recovery_fingerprint_mismatch)
     var refresh by remember(session) { mutableStateOf(0L) }
     val scope = rememberCoroutineScope()
     LaunchedEffect(session, refresh) {
         if (session == null) { snapshot = null; return@LaunchedEffect }
         failed = false
-        try { snapshot = onLoad() } catch (failure: Exception) {
+        try { snapshot = onLoad(session) } catch (failure: Exception) {
             if (failure is CancellationException) throw failure
             failed = true
         }
@@ -699,6 +844,7 @@ private fun MemberRecoveryCard(
             notice = when (result) {
                 is MemberRecoveryActionResult.Completed -> result.notice
                 MemberRecoveryActionResult.Cancelled -> "Recovery signing was cancelled. Nothing was submitted."
+                MemberRecoveryActionResult.FingerprintMismatch -> fingerprintMismatch
                 MemberRecoveryActionResult.NoCredential -> "The required passkey is unavailable. Nothing was submitted."
                 is MemberRecoveryActionResult.Failed -> "Recovery is not confirmed. Existing encrypted records were not replaced; current status is being refreshed."
             }
@@ -717,6 +863,10 @@ private fun MemberRecoveryCard(
                 Text("Recovery", style = MaterialTheme.typography.titleLarge)
                 Text("Recovery role", fontWeight = FontWeight.SemiBold)
                 Text(if (current.keyStatus.publicKey == null) "This device has no recovery-only encryption key." else "This device can receive a named recovery share.")
+                current.helperFingerprint?.let { fingerprint ->
+                    Text(stringResource(R.string.recovery_share_helper_fingerprint))
+                    SelectionContainer { Text(fingerprint) }
+                }
                 Button(enabled = !busy && current.keyStatus.publicKey == null, onClick = { launchAction(onRegister) }) { Text("Enable this device as a recoverer") }
 
                 Text("Your recovery policy", fontWeight = FontWeight.SemiBold)
@@ -732,16 +882,30 @@ private fun MemberRecoveryCard(
                     label = { Text("Recoverer household reference") },
                     modifier = Modifier.fillMaxWidth(),
                 )
+                OutlinedTextField(
+                    value = helperFingerprint,
+                    onValueChange = { helperFingerprint = it },
+                    label = { Text(stringResource(R.string.recovery_enter_helper_fingerprint)) },
+                    enabled = !busy,
+                    singleLine = true,
+                )
                 Button(
-                    enabled = !busy && canConfigure && privateNodeState == MemberPrivateNodeState.READY && recoverer.isNotEmpty() && recoverer != session.household,
-                    onClick = { val selected = recoverer; launchAction { onConfigure(it, selected) } },
+                    enabled = helperFingerprint.isNotBlank() && !busy && canConfigure && privateNodeState == MemberPrivateNodeState.READY && recoverer.isNotEmpty() && recoverer != session.household,
+                    onClick = { val selected = recoverer; val fingerprint = helperFingerprint; launchAction { onConfigure(it, selected, fingerprint) } },
                 ) { Text("Review and configure recovery") }
                 if (!canConfigure) Text("This build has no independently delivered recovery notice channel, so recovery configuration remains closed.")
 
                 if (privateNodeState == MemberPrivateNodeState.RECOVERY_REQUIRED) {
                     Text("Restore this device", fontWeight = FontWeight.SemiBold)
                     Text("A recovered passkey does not restore the encrypted records by itself.")
-                    Button(enabled = !busy, onClick = { launchAction(onBegin) }) { Text("Begin lost-device recovery") }
+                    current.requesterFingerprint?.let { fingerprint ->
+                        Text(stringResource(R.string.recovery_share_request_fingerprint))
+                        SelectionContainer { Text(fingerprint) }
+                    }
+                    Button(enabled = !busy && current.configuration.configured && helperFingerprint.isNotBlank(), onClick = {
+                        val confirmed = helperFingerprint
+                        launchAction { onBegin(it, confirmed) }
+                    }) { Text("Begin lost-device recovery") }
                 }
 
                 Text("Ceremonies", fontWeight = FontWeight.SemiBold)
@@ -753,12 +917,31 @@ private fun MemberRecoveryCard(
                             Text(if (request.owner == session.household) "Your recovery" else "Recovery requested by a person who named you")
                             Text("Policy version ${request.epoch}")
                             if (request.recoverer == session.household && request.state == "pending") {
-                                Button(enabled = !busy, onClick = { launchAction { onApprove(it, request) } }) { Text("Review and approve recovery") }
+                                var fingerprint by remember(session, request.id) { mutableStateOf("") }
+                                OutlinedTextField(
+                                    value = fingerprint,
+                                    onValueChange = { fingerprint = it },
+                                    label = { Text(stringResource(R.string.recovery_enter_request_fingerprint)) },
+                                    enabled = !busy,
+                                    singleLine = true,
+                                )
+                                Button(enabled = !busy && fingerprint.isNotBlank(), onClick = {
+                                    val confirmed = fingerprint
+                                    launchAction { onApprove(it, request, confirmed) }
+                                }) { Text("Review and approve recovery") }
                             }
                             if (request.owner == session.household && request.state == "completed") {
-                                Button(enabled = !busy && privateNodeState == MemberPrivateNodeState.RECOVERY_REQUIRED, onClick = { launchAction { onFinish(it, request) } }) { Text("Install recovered key") }
+                                Button(enabled = !busy && privateNodeState == MemberPrivateNodeState.RECOVERY_REQUIRED && helperFingerprint.isNotBlank(), onClick = {
+                                    val confirmed = helperFingerprint
+                                    launchAction { onFinish(it, request, confirmed) }
+                                }) { Text("Install recovered key") }
                             }
                             if (request.owner == session.household && request.state == "approved") Text("The recoverer approved. The key remains unavailable until the independent notice is delivered.")
+                            if (request.owner == session.household && request.state in setOf("pending", "approved")) {
+                                TextButton(enabled = !busy, onClick = {
+                                    launchAction { onCancel(it, request) }
+                                }) { Text("Cancel this recovery request with passkey") }
+                            }
                         }
                     }
                 }
@@ -1234,18 +1417,20 @@ private fun Exception.endsPrivateSession() = this is MemberFailure.Expired || th
 private fun MemberAccountCard(
     onSignIn: suspend () -> MemberAuthenticationResult,
     onRegister: suspend (String) -> MemberAuthenticationResult,
-    onSignedIn: suspend (MemberSessionInfo) -> MemberPrivateNodeState,
+    onSignedIn: suspend (MemberSessionInfo) -> MemberPrivateNodeState?,
 ) {
     var invitation by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("Connect this device before viewing private household information.") }
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val cleanupNotice = stringResource(R.string.account_pending_cleanup)
     fun describe(result: MemberAuthenticationResult): String = when (result) {
         is MemberAuthenticationResult.SignedIn -> "Connected. Your private household information is ready."
         MemberAuthenticationResult.Registered -> "Device connected. Sign in to continue."
         MemberAuthenticationResult.Cancelled -> "Nothing changed."
         MemberAuthenticationResult.NoCredential -> "No passkey is available for this account."
-        is MemberAuthenticationResult.Failed -> "The account could not be connected. Try again."
+        is MemberAuthenticationResult.Failed -> if (result.failure == MemberFailure.CleanupPending) cleanupNotice
+        else "The account could not be connected. Try again."
     }
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1257,6 +1442,7 @@ private fun MemberAccountCard(
                     if (result is MemberAuthenticationResult.SignedIn) {
                         status = try {
                             when (onSignedIn(result.session)) {
+                                null -> "Sign in to continue."
                                 MemberPrivateNodeState.READY -> "Connected. Encrypted private records are ready."
                                 MemberPrivateNodeState.RECOVERY_REQUIRED -> "Connected, but this installation needs recovery before protected actions can open."
                                 MemberPrivateNodeState.LOCKED -> "Connected, but private records could not be opened."

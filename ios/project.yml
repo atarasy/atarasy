@@ -17,6 +17,8 @@ settings:
       SWIFT_ACTIVE_COMPILATION_CONDITIONS: "DEBUG ATARASY_UI_TEST_FIXTURES"
   base:
     SWIFT_VERSION: '6.0'
+    ATARASY_FENCED_HOST_MOVE: "NO"
+    ATARASY_LEAVE_CONFIRMATION: "NO"
     CODE_SIGNING_ALLOWED: NO
     # The member's app is localised (vault `80` D-5); the compiler lists every localisable
     # literal so the string tables can be checked for coverage.

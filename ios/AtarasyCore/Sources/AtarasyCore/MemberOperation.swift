@@ -208,15 +208,19 @@ public final class ProtectedFileMemberOperationStore: MemberOperationStore, @unc
     public func removeAll(household: String) throws {
         try lock.withLock {
             let reference = scope(household)
-            for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) where url.pathExtension == "private" {
-                // The envelope names the scope in clear, so a journal whose key is
-                // already gone is still removed with the household it belongs to.
-                guard let data = try? Data(contentsOf: url),
-                      let envelope = try? JSONDecoder().decode(ProtectedOperationEnvelope.self, from: data),
-                      envelope.scope == reference else { continue }
-                try FileManager.default.removeItem(at: url)
-            }
-            try vault.forget(scope: reference)
+            var complete = true
+            do {
+                for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) where url.pathExtension == "private" {
+                    // The envelope scope permits retries even after the journal key was removed.
+                    do {
+                        let data = try Data(contentsOf: url)
+                        let envelope = try JSONDecoder().decode(ProtectedOperationEnvelope.self, from: data)
+                        if envelope.scope == reference { try FileManager.default.removeItem(at: url) }
+                    } catch { complete = false }
+                }
+            } catch { complete = false }
+            do { try vault.forget(scope: reference) } catch { complete = false }
+            guard complete else { throw MemberFailure.storage }
         }
     }
     public func load(id: String) throws -> MemberOperationHandle? { try lock.withLock { try read(id) } }

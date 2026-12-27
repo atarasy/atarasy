@@ -125,6 +125,7 @@ public actor MemberPrivateNode {
     private let vault: any MemberOperationKeyVault
     private var session: MemberSessionInfo?
     private var crypto: MemberPrivateNodeCrypto?
+    private var generation: UInt64 = 0
     public private(set) var state: MemberPrivateNodeState = .locked
     public init(environment: MemberEnvironment, service: any MemberPrivateNodeService, vault: any MemberOperationKeyVault) { self.environment = environment; self.service = service; self.vault = vault }
     private func verify(_ records: [MemberPrivateNodeRecord], codec: MemberPrivateNodeCrypto, household: String) throws {
@@ -134,7 +135,11 @@ public actor MemberPrivateNode {
         }
     }
     public func open(session: MemberSessionInfo) async throws -> MemberPrivateNodeState {
-        lock(); let index = try await service.privateNodeRecords(), reference = PrivateNodeCodec.scope(environment: environment, household: session.household)
+        lock()
+        let started = generation
+        let index = try await service.privateNodeRecords()
+        guard started == generation, !Task.isCancelled else { throw CancellationError() }
+        let reference = PrivateNodeCodec.scope(environment: environment, household: session.household)
         var key = try vault.key(scope: reference, create: false)
         if key == nil {
             guard index.records.isEmpty else { state = .recoveryRequired; return state }
@@ -149,10 +154,12 @@ public actor MemberPrivateNode {
         } else {
             try verify(index.records, codec: codec, household: session.household)
         }
+        guard started == generation, !Task.isCancelled else { throw CancellationError() }
         self.session = session; crypto = codec; state = .ready; return state
     }
     public func write(id: String = UUID().uuidString.lowercased(), expectedRevision: Int64, clear: Data) async throws -> MemberPrivateNodeRecord {
         guard state == .ready, let session, let crypto else { throw MemberFailure.storage }
+        guard expectedRevision >= 0, expectedRevision < 9_007_199_254_740_991 else { throw MemberFailure.invalidInput }
         let envelope = try crypto.seal(clear, environment: environment, household: session.household, id: id, revision: expectedRevision + 1)
         let record = try await service.writePrivateNodeRecord(id: id, expectedRevision: expectedRevision, envelope: envelope)
         guard try crypto.open(record, environment: environment, household: session.household) == clear else { throw MemberFailure.scopeMismatch }
@@ -180,12 +187,30 @@ public actor MemberPrivateNode {
         }
         return .init(key: key, source: index.records, target: moved, clearDigests: digests)
     }
-    public func installRecoveredKey(_ key: Data, session: MemberSessionInfo) async throws {
+    public func installRecoveredKey(_ key: Data, session: MemberSessionInfo, expectedRecords: [MemberPrivateNodeRecord]? = nil) async throws {
         guard state == .recoveryRequired, key.count == 32 else { throw MemberFailure.storage }
-        let index = try await service.privateNodeRecords(); guard !index.records.isEmpty else { throw MemberFailure.storage }
+        let started = generation
+        let index = try await service.privateNodeRecords()
+        guard started == generation, !Task.isCancelled else { throw CancellationError() }
+        guard !index.records.isEmpty else { throw MemberFailure.storage }
+        if let expectedRecords, index.records != expectedRecords {
+            throw MemberFailure.scopeMismatch
+        }
         let codec = try MemberPrivateNodeCrypto(key: key); try verify(index.records, codec: codec, household: session.household)
         try vault.install(key: key, scope: PrivateNodeCodec.scope(environment: environment, household: session.household))
         self.session = session; crypto = codec; state = .ready
     }
-    public func lock() { session = nil; crypto = nil; state = .locked }
+    func verifyMoveRecords(_ expected: [MemberPrivateNodeRecord], session: MemberSessionInfo) async throws {
+        guard state == .ready, self.session == session, let crypto else { throw MemberFailure.storage }
+        let started = generation
+        let records = try await service.privateNodeRecords().records
+        guard started == generation, !Task.isCancelled else { throw CancellationError() }
+        guard records == expected else { throw MemberFailure.scopeMismatch }
+        try verify(records, codec: crypto, household: session.household)
+    }
+    public func lock() { generation &+= 1; session = nil; crypto = nil; state = .locked }
+    func forget(household: String) throws {
+        if session == nil || session?.household == household { lock() }
+        try vault.forget(scope: PrivateNodeCodec.scope(environment: environment, household: household))
+    }
 }

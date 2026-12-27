@@ -42,7 +42,6 @@ data class FrozenMemberDecision(
 )
 
 object MemberDecisionWire {
-    private val json = Json { ignoreUnknownKeys = false; isLenient = false }
     private val preparedKeys = "profile operationID requestDigest reviewedRevision expiresAt canonical review operationState publicKey".split(' ').toSet()
 
     fun prepareBody(local: PreparedMemberDecision): ByteArray = buildJsonObject {
@@ -53,7 +52,7 @@ object MemberDecisionWire {
     }.toString().toByteArray()
 
     fun prepared(bytes: ByteArray, environment: MemberEnvironment, expectedCanonical: String, expectedProfile: String = MEMBER_DECISION_PROFILE): MemberPreparedDecision = malformed {
-        val text = bytes.toString(StandardCharsets.UTF_8); val root = json.parseToJsonElement(text).jsonObject
+        val (root, raw) = MemberAuthenticationWire.passkeyResponse(bytes)
         require(root.keys == preparedKeys)
         fun string(key: String) = root.getValue(key).jsonPrimitive.let { require(it.isString); it.content }
         val profile = string("profile"); val operationId = string("operationID"); val requestDigest = string("requestDigest"); val revision = string("reviewedRevision")
@@ -72,7 +71,6 @@ object MemberDecisionWire {
         val scope = JsonArray(listOf(JsonPrimitive(1), JsonPrimitive(environment.name), JsonPrimitive(environment.origin), JsonPrimitive(environment.relyingPartyId))).toString()
         val envelope = JsonArray(listOf(JsonPrimitive(profile), JsonPrimitive(scope), JsonPrimitive(operationId), JsonPrimitive(requestDigest), JsonPrimitive(revision))).toString()
         require(challenge == Canonical.challenge(envelope)) { "scope" }
-        val raw = MemberAuthenticationWire.rawObjectMember(text, "publicKey") ?: error("publicKey")
         MemberPreparedDecision(profile, operationId, requestDigest, revision, expiry, canonical, review, state, publicKey, raw, challenge, credentialId)
     }
 

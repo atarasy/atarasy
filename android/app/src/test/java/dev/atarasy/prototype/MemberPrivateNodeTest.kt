@@ -87,6 +87,11 @@ class MemberPrivateNodeTest {
         // wrong, as opposed to the local vault failing to read or write.
         assertThrows(MemberFailure.KeyMismatch::class.java) { runBlocking { replacement.installRecoveredKey(ByteArray(32) { 9 }, session) } }
         replacement.installRecoveredKey(recoveryKey, session); assertTrue(replacement.read(id).contentEquals(clear))
+        replacement.verifyMoveRecords(move.source, session)
+        replacement.write(id = id, expectedRevision = 1, clear = "later source edit".toByteArray())
+        assertThrows(MemberFailure.ScopeMismatch::class.java) {
+            runBlocking { replacement.verifyMoveRecords(move.source, session) }
+        }
         firstDirectory.deleteRecursively(); replacementDirectory.deleteRecursively()
         Unit
     }
@@ -100,6 +105,7 @@ class MemberPrivateNodeTest {
     private class ForeignPrivateNodeKeyVault(private val key: ByteArray = ByteArray(32) { 7 }) : MemberPrivateNodeKeyVault {
         override fun load(scope: String): ByteArray = key
         override fun create(scope: String): ByteArray = key
+        override fun forget(scope: String) {}
         override fun install(scope: String, key: ByteArray) {}
     }
 

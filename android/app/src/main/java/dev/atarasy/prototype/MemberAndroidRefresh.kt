@@ -59,9 +59,11 @@ class MemberAndroidRefresh(private val sessions: MemberSessionClient, private va
     suspend fun status(): MemberAndroidRefreshSubscription {
         val (reply, _) = sessions.readWithSession("/member/android-refresh"); return decode(reply)
     }
-    suspend fun register(): MemberAndroidRefreshSubscription {
+    suspend fun register(expected: MemberSessionInfo): MemberAndroidRefreshSubscription {
+        if (sessions.activeInfo() != expected) throw MemberFailure.Superseded
         val installation = registrations.installation(); val body = buildJsonObject { put("installation", JsonPrimitive(installation)) }.toString().toByteArray()
-        val (reply, _) = sessions.readWithSession("/member/android-refresh/subscription", body = body); return decode(reply).also { if (!it.active) throw MemberFailure.ScopeMismatch }
+        val (reply, _) = sessions.readWithSession("/member/android-refresh/subscription", body = body, expected = expected)
+        return decode(reply).also { if (!it.active) throw MemberFailure.ScopeMismatch }
     }
     suspend fun disable(): MemberAndroidRefreshSubscription {
         val (reply, _) = sessions.readWithSession("/member/android-refresh/disable", body = "{}".toByteArray()); return decode(reply).also { if (it.active) throw MemberFailure.ScopeMismatch }

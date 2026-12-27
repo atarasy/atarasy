@@ -70,7 +70,7 @@ object MemberDialsCodec {
         value
     }
     fun prepared(bytes: ByteArray, environment: MemberEnvironment, session: MemberSessionInfo, now: Long): PreparedMemberMandateChange = malformed {
-        val text = bytes.toString(Charsets.UTF_8); val root = json.parseToJsonElement(text).jsonObject
+        val (root, rawPublicKey) = MemberAuthenticationWire.passkeyResponse(bytes)
         require(root.keys == changeKeys + "publicKey")
         val change = change(JsonObject(root - "publicKey"), session); require(change.state == "pending")
         val publicKey = root.getValue("publicKey").jsonObject; require(publicKey.keys == setOf("challenge", "rpId", "userVerification", "allowCredentials"))
@@ -78,7 +78,6 @@ object MemberDialsCodec {
         require(publicKey.string("rpId") == environment.relyingPartyId && publicKey.string("userVerification") == "required")
         val allowed = publicKey.getValue("allowCredentials").jsonArray; require(allowed.size == 1)
         val credential = allowed.single().jsonObject; require(credential.keys == setOf("type", "id") && credential.string("type") == "public-key")
-        val rawPublicKey = MemberAuthenticationWire.rawObjectMember(text, "publicKey") ?: error("publicKey")
         PreparedMemberMandateChange(change, publicKey, rawPublicKey, session.id, credential.string("id"), minOf(session.expiresAt, now + 300_000))
     }
     private fun <T> list(bytes: ByteArray, key: String, decode: (JsonElement) -> T): List<T> = malformed {
