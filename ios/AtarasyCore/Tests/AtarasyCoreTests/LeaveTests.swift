@@ -12,9 +12,12 @@ private final class LeaveVault: MemberSessionVault, @unchecked Sendable {
 private actor LeaveTransport: MemberHTTPTransport {
     struct Reply: Sendable { let status: Int; let data: Data }
     var replies: [Reply]; var requests: [URLRequest] = []
+    private var beforeSubmitReply: (@Sendable () async -> Void)?
     init(_ replies: [Reply]) { self.replies = replies }
+    func onSubmitReply(_ callback: @escaping @Sendable () async -> Void) { beforeSubmitReply = callback }
     func send(_ request: URLRequest) async throws -> MemberHTTPReply {
         requests.append(request); guard !replies.isEmpty else { throw MemberFailure.unavailable }; let reply = replies.removeFirst()
+        if request.url?.path == "/member/account/leave/submit" { await beforeSubmitReply?() }
         return .init(url: request.url!, status: reply.status, contentType: "application/json", cacheControl: "no-store", data: reply.data)
     }
     func paths() -> [String] { requests.map { $0.url!.path } }
@@ -129,6 +132,24 @@ private actor LeaveTransport: MemberHTTPTransport {
         do { _ = try await client.offers(presenter: "merchant"); XCTFail("Expected the session to be gone") }
         catch MemberFailure.expired {} catch MemberFailure.scopeMismatch {}
     }
+    func testReceiptStillRemovesTheSavedSessionIfTheDeviceLocksAfterSubmit() async throws {
+        let env = try environment()
+        let session = MemberSessionInfo(id: "session", household: household, presenters: [], expiresAt: 5000)
+        let left: [String: Any] = ["profile": "atarasy.member-left.1", "household": household, "leftAt": 1500, "deleted": [:]]
+        let vault = LeaveVault()
+        let transport = LeaveTransport([.init(status: 200, data: try JSONEncoder().encode(session)),
+                                        .init(status: 200, data: try data(leaveCeremony(env.origin.absoluteString))),
+                                        .init(status: 200, data: try data(left))])
+        let client = try await client(transport, vault, env, session: session)
+        let prepared = try await client.prepareLeave()
+        await transport.onSubmitReply { await client.lockLocalAccess() }
+        let assertion = MemberPasskeyResponse.assertion(id: "YQ", clientDataJSON: "Yg", authenticatorData: "Yw", signature: "ZA", userHandle: "ZQ")
+
+        let result = try await client.leave(prepared, assertion: assertion)
+
+        XCTAssertEqual(result.household, household)
+        XCTAssertNil(try vault.load(environment: env, household: household))
+    }
     func testSubmitFourOhNineIsATypedRefusalAndKeepsTheLocalSession() async throws {
         let env = try environment(), session = MemberSessionInfo(id: "session", household: household, presenters: ["merchant"], expiresAt: 5000)
         let ceremony = leaveCeremony(env.origin.absoluteString)
@@ -233,6 +254,13 @@ private actor LeaveTransport: MemberHTTPTransport {
     }
 }
 
+private struct UnavailableLeaveJournal: MemberOperationStore {
+    func save(_ handle: MemberOperationHandle) throws { throw MemberFailure.storage }
+    func load(id: String) throws -> MemberOperationHandle? { throw MemberFailure.storage }
+    func claim(_ handle: MemberOperationHandle, confirmation: String) throws { throw MemberFailure.storage }
+    func removeAll(household: String) throws { throw MemberFailure.storage }
+}
+
 @MainActor final class LeaveAccountTests: XCTestCase {
     func testStatusWithBlockersDoesNotOfferDeletion() async {
         let service = LeaveAccountService()
@@ -265,6 +293,29 @@ private actor LeaveTransport: MemberHTTPTransport {
         XCTAssertEqual(account.leavePhase, .done)
         XCTAssertEqual(account.leaveResult?.leftAt, 4000)
         XCTAssertTrue(account.leaveNotice.contains("deleted"))
+    }
+    func testAConfirmedDeletionResumesDeviceCleanupFromDiskWithoutAnotherHostRequest() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let environment = try MemberEnvironment(name: "test", origin: XCTUnwrap(URL(string: "https://unit.example")))
+        let journal = try MemberLocalDeletionJournal(directory: directory, environment: environment)
+        let service = LeaveAccountService()
+        service.prepared = .init(ceremony: .init(id: "leave-1", expiresAt: 9_000_000, publicKey: [:]), id: "leave-1", household: "server-household", origin: "https://unit.example", rpID: "unit.example", digest: "digest")
+        service.leftResult = .init(profile: "atarasy.member-left.1", household: "server-household", leftAt: 4000, deleted: .object([:]))
+        let account = MemberAccount(service: service, passkeys: LeavePasskeys(), operations: UnavailableLeaveJournal(), deletionJournal: journal)
+        await account.restore(household: "server-household")
+        await account.refreshLeaveStatus()
+        await account.deleteAccount()
+        XCTAssertNil(account.session)
+        XCTAssertEqual(account.leavePhase, .localCleanupPending)
+        XCTAssertEqual(try journal.load(), "server-household")
+
+        let restarted = MemberAccount(service: service, passkeys: LeavePasskeys(), deletionJournal: journal)
+        XCTAssertTrue(restarted.localDeletionPending)
+        await restarted.retryLocalAccountDeletion()
+        XCTAssertEqual(restarted.leavePhase, .done)
+        XCTAssertNil(try journal.load())
+        XCTAssertEqual(service.calls, ["status", "prepare", "leave"])
     }
     func testARefusalAtSubmitShowsItsBlockersKeepsTheSessionAndLeavesRefreshOn() async {
         let service = LeaveAccountService()

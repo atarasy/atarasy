@@ -86,6 +86,7 @@ class MemberHostMoveService(
             root.text("sourceOrigin") != environment.origin || root.text("targetOrigin") != target.origin) throw MemberFailure.ScopeMismatch
         val bytes = MemberHostMoveWire.archiveBytes(encoded)
         if (!MemberHostMoveWire.digest(digest) || MemberPrivateNodeCodec.b64(MessageDigest.getInstance("SHA-256").digest(bytes)) != digest) throw MemberFailure.Malformed
+        MemberAuthenticationWire.checkJsonStructure(bytes.toString(Charsets.UTF_8))
         val archive = MemberHostMoveWire.objectOf(bytes)
         if (archive.keys != setOf("profile", "move", "household", "sourceOrigin", "targetOrigin", "exportedAt", "node", "privateRecords", "recovery") ||
             archive.text("profile") != "atarasy.member-host-archive.1" || archive.text("move") != id || archive.text("household") != session.household ||

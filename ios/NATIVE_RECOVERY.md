@@ -1,6 +1,6 @@
 # Native member recovery
 
-The configured account exposes a separate recovery screen. Recovery setup stays closed unless trusted application configuration supplies `AtarasyRecoveryNoticeChannel`, an opaque token for a delivery route independent of the named recoverer. The app never invents a fallback channel.
+The account exposes a separate recovery screen. The app suspends policy setup and recoverer approval until it can verify the recipient's public key independently of the host. The status and log remain readable, and a replacement device can still request recovery or install material from a completed recovery.
 
 ## Key and share placement
 
@@ -30,4 +30,4 @@ The requester key is removed only after successful record verification and key i
 
 Core tests cover all three reconstruction pairs, duplicate/tampered shares, packet recipient and context binding, wrong-key refusal before Keychain installation, completed replacement-device recovery and strict decoding of a fixture emitted by the Valence PostgreSQL HTTP test. The native client also rejects role projections that expose the host share to a recoverer.
 
-The checked-in app build normally has no independent channel token, so recovery configuration remains visibly unavailable. No delivery provider is connected, and no real-device recovery ceremony has been accepted. These are deployment and device gates for IOS-B20, not results implied by the local simulator and service tests.
+Re-enabling share transfer requires independent recipient-key verification before the client sends any share and a separately delivered recovery notice. Deployment must verify both controls on a real device with the intended notice provider.

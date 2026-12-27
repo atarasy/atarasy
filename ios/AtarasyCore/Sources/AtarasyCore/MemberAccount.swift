@@ -25,6 +25,7 @@ public protocol MemberAccountService: MemberProposalService {
     func leaveStatus() async throws -> MemberLeaveStatus
     func prepareLeave() async throws -> PreparedMemberLeave
     func leave(_ prepared: PreparedMemberLeave, assertion: MemberPasskeyResponse) async throws -> MemberLeft
+    func removeDeletedSession(household: String) async throws
     func exportAccount() async throws -> MemberExport
 }
 extension MemberClient: MemberAccountService {}
@@ -44,10 +45,40 @@ public extension MemberAccountService {
     func leaveStatus() async throws -> MemberLeaveStatus { throw MemberFailure.unavailable }
     func prepareLeave() async throws -> PreparedMemberLeave { throw MemberFailure.unavailable }
     func leave(_ prepared: PreparedMemberLeave, assertion: MemberPasskeyResponse) async throws -> MemberLeft { throw MemberFailure.unavailable }
+    func removeDeletedSession(household: String) async throws {}
     func exportAccount() async throws -> MemberExport { throw MemberFailure.unavailable }
 }
 
-public enum MemberLeavePhase: String, Sendable { case idle, checkingStatus, blocked, ready, signing, done, failed }
+public enum MemberLeavePhase: String, Sendable { case idle, checkingStatus, blocked, ready, signing, done, failed, localCleanupPending }
+
+/// Persists a confirmed deletion's household so local cleanup can resume after restart.
+public struct MemberLocalDeletionJournal: Sendable {
+    private let file: URL
+    public init(directory: URL, environment: MemberEnvironment) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var directory = directory
+        var settings = URLResourceValues()
+        settings.isExcludedFromBackup = true
+        try directory.setResourceValues(settings)
+        file = directory.appendingPathComponent(PrivateNodeCodec.scope(environment: environment, household: ""))
+    }
+    func load() throws -> String? {
+        do {
+            let data = try Data(contentsOf: file)
+            guard (1...2048).contains(data.count), let household = String(data: data, encoding: .utf8) else { throw MemberFailure.storage }
+            return household
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+    }
+    func save(_ household: String) throws {
+        let data = Data(household.utf8)
+        guard (1...2048).contains(data.count) else { throw MemberFailure.storage }
+        try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+    func clear() throws {
+        do { try FileManager.default.removeItem(at: file) }
+        catch let error as CocoaError where error.code == .fileNoSuchFile {}
+    }
+}
 
 @MainActor public final class MemberAccount: ObservableObject {
     @Published public private(set) var session: MemberSessionInfo? { didSet { statements?.setSession(session); decisions?.setSession(session); withdrawals?.setSession(session); permissions?.setSession(session); permissionRequests?.setSession(session); recovery?.setSession(session); hostMove?.setSession(session); mandates = []; mandateReview = nil; effectiveMandates = []; mandateChanges = []; preparedMandateChange = nil; dialsNotice = ""; leavePhase = .idle; leaveBlockers = []; leaveResult = nil; leaveNotice = ""; leaveExport = nil; leaveExportNotice = ""; if session == nil { privateNodeState = .locked; privateNodeNotice = ""; refreshSubscription = nil; refreshNotice = ""; if let privateNode { Task { await privateNode.lock() } } } } }
@@ -72,6 +103,7 @@ public enum MemberLeavePhase: String, Sendable { case idle, checkingStatus, bloc
     @Published public private(set) var leaveNotice = ""
     @Published public private(set) var leaveExport: MemberExport?
     @Published public private(set) var leaveExportNotice = ""
+    @Published public private(set) var localDeletionPending = false
     public let statements: MemberStatementFlow?
     public let permissionRequests: MemberPermissionRequests?
     public let permissions: MemberPermissions?
@@ -85,9 +117,12 @@ public enum MemberLeavePhase: String, Sendable { case idle, checkingStatus, bloc
     private let passkeys: any MemberPasskeyAuthorising
     /// §14.3. The device's own journal, cleared when the account is deleted.
     private let operations: (any MemberOperationStore)?
+    private let deletionJournal: MemberLocalDeletionJournal?
+    private var pendingDeletionHousehold: String?
     private var generation: UInt64 = 0
-    public init(service: any MemberAccountService, passkeys: any MemberPasskeyAuthorising, statements: MemberStatementFlow? = nil, decisions: MemberDigitalFlow? = nil, withdrawals: MemberWithdrawalFlow? = nil, permissions: MemberPermissions? = nil, permissionRequests: MemberPermissionRequests? = nil, privateNode: MemberPrivateNode? = nil, recovery: MemberRecoveryFlow? = nil, hostMove: MemberHostMoveFlow? = nil, operations: (any MemberOperationStore)? = nil) {
+    public init(service: any MemberAccountService, passkeys: any MemberPasskeyAuthorising, statements: MemberStatementFlow? = nil, decisions: MemberDigitalFlow? = nil, withdrawals: MemberWithdrawalFlow? = nil, permissions: MemberPermissions? = nil, permissionRequests: MemberPermissionRequests? = nil, privateNode: MemberPrivateNode? = nil, recovery: MemberRecoveryFlow? = nil, hostMove: MemberHostMoveFlow? = nil, operations: (any MemberOperationStore)? = nil, deletionJournal: MemberLocalDeletionJournal? = nil) {
         self.operations = operations
+        self.deletionJournal = deletionJournal
         self.service = service; self.passkeys = passkeys; self.statements = statements; self.decisions = decisions; self.withdrawals = withdrawals; self.permissions = permissions; self.permissionRequests = permissionRequests; self.privateNode = privateNode; self.recovery = recovery; self.hostMove = hostMove
         proposals = MemberProposals(service: service)
         proposals.onSessionUnavailable = { [weak self] in
@@ -96,6 +131,12 @@ public enum MemberLeavePhase: String, Sendable { case idle, checkingStatus, bloc
             self.notice = L("You have been signed out. Sign in again.")
         }
         hostMove?.onRetired = { [weak self] in self?.generation &+= 1; self?.session = nil; self?.notice = L("Your data has moved. Sign in at the new host.") }
+        do {
+            pendingDeletionHousehold = try deletionJournal?.load()
+            localDeletionPending = pendingDeletionHousehold != nil
+        } catch {
+            localDeletionPending = true
+        }
     }
     // Closing hides late results. A verification already sent can still complete on the service.
     public func close() { generation &+= 1; session = nil; proposals.setSession(nil); privateNodeState = .locked; privateNodeNotice = ""; notice = "" }
@@ -146,7 +187,7 @@ public enum MemberLeavePhase: String, Sendable { case idle, checkingStatus, bloc
         catch { if started == generation { notice = message(error) } }
     }
     public func enrol(invitation: String) async {
-        guard session == nil else { return }
+        guard session == nil, !localDeletionPending else { return }
         await run {
             let started = generation
             let ceremony = try await service.registrationOptions(invitation: invitation)
@@ -159,7 +200,7 @@ public enum MemberLeavePhase: String, Sendable { case idle, checkingStatus, bloc
         }
     }
     public func signIn() async {
-        guard session == nil else { return }
+        guard session == nil, !localDeletionPending else { return }
         await run {
             let started = generation
             let ceremony = try await service.loginOptions()
@@ -172,7 +213,7 @@ public enum MemberLeavePhase: String, Sendable { case idle, checkingStatus, bloc
         }
     }
     public func restore(household: String) async {
-        guard session == nil else { return }
+        guard session == nil, !localDeletionPending else { return }
         await run {
             let started = generation
             let info = try await service.restore(household: household)
@@ -337,14 +378,7 @@ public enum MemberLeavePhase: String, Sendable { case idle, checkingStatus, bloc
             else { leavePhase = .blocked; leaveBlockers = status.blockers }
         }
     }
-    /// Prepares a fresh review, signs it with the passkey, and submits it. On success the
-    /// session and every piece of local session-bound state are cleared at least as
-    /// thoroughly as `signOut()` and `retireHost` clear them, since the household no longer
-    /// exists on this host: the remote refresh registration (as `signOut()` disables it),
-    /// the local session and private-node key material (as `retireHost` removes them via
-    /// `removeRetiredLocalSession`), and the decrypted in-memory state (as both do, through
-    /// the `session` `didSet`). A blocker that appeared since the last status check returns
-    /// the flow to `.blocked` instead of failing outright.
+    /// Local erasure starts only after a verified host receipt.
     public func deleteAccount() async {
         guard session != nil, leavePhase == .ready else { return }
         await run {
@@ -360,17 +394,15 @@ public enum MemberLeavePhase: String, Sendable { case idle, checkingStatus, bloc
                 let assertion = try await passkeys.authorise(prepared.ceremony, kind: .leave)
                 try Task.checkCancellation()
                 guard started == generation, session != nil else { return }
-                let result = try await service.leave(prepared, assertion: assertion)
-                guard started == generation else { return }
-                generation &+= 1
-                session = nil
-                proposals.setSession(nil)
-                // §14.3. The host deleted its side; this device's own journal of the
-                // household's operations goes with it, and its key with the journal.
-                try? operations?.removeAll(household: result.household)
-                leavePhase = .done
+                let result: MemberLeft
+                // View teardown must not cancel the final submission after passkey approval.
+                do { result = try await Task { try await service.leave(prepared, assertion: assertion) }.value }
+                catch MemberLeaveError.localSessionNotRemoved(let confirmed) { result = confirmed }
+                generation &+= 1; session = nil; proposals.setSession(nil)
                 leaveResult = result
-                leaveNotice = L("Your account and everything stored for it have been deleted. This device is signed out.")
+                pendingDeletionHousehold = result.household
+                localDeletionPending = true
+                await clearDeletedAccount(household: result.household)
             } catch {
                 guard started == generation, session != nil else { return }
                 if let leaveError = error as? MemberLeaveError, case .blocked(let blockers) = leaveError {
@@ -389,6 +421,36 @@ public enum MemberLeavePhase: String, Sendable { case idle, checkingStatus, bloc
                 }
             }
         }
+    }
+    public func retryLocalAccountDeletion() async {
+        guard localDeletionPending else { return }
+        await run {
+            do {
+                let household = try pendingDeletionHousehold ?? deletionJournal?.load()
+                if let household { await clearDeletedAccount(household: household) }
+                else { localDeletionPending = false }
+            } catch {
+                notice = L("Device cleanup could not be finished. Try cleaning up this device again.")
+            }
+        }
+    }
+    private func clearDeletedAccount(household: String) async {
+        var failure = false
+        do { try deletionJournal?.save(household) } catch { failure = true }
+        do { try await service.removeDeletedSession(household: household) } catch { failure = true }
+        await privateNode?.lock()
+        do { try operations?.removeAll(household: household) } catch { failure = true }
+        do { try recovery?.removeAccountMaterial(household: household) } catch { failure = true }
+        if !failure {
+            do { try deletionJournal?.clear() } catch { failure = true }
+        }
+        localDeletionPending = failure
+        if !failure { pendingDeletionHousehold = nil }
+        leavePhase = failure ? .localCleanupPending : .done
+        leaveNotice = failure
+            ? L("Your host confirmed the deletion. Cleanup on this device is pending.")
+            : L("Your account was deleted at the host. This app cleared its local account data.")
+        notice = leaveNotice
     }
     /// A member's full export, offered before deletion so leaving costs nothing they cannot
     /// keep. Read-only; never itself a step of deletion.

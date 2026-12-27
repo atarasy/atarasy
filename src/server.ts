@@ -20,11 +20,36 @@
  * was written, before it was pointed at anything but a scratch engine.
  */
 import { join } from "node:path";
+import { referenceTokenHeader, requireReferenceToken } from "./reference-engine.js";
 
-const engine = process.env.VALENCE_ENGINE_URL?.replace(/\/+$/, "");
-if (!engine) {
-  console.error("VALENCE_ENGINE_URL must be set to the engine this hub asks for offers.");
-  process.exit(1);
+if (import.meta.main && !Bun.semver.satisfies(Bun.version, ">=1.4.5")) {
+  throw new Error("Atarasy requires Bun 1.4.5 or newer.");
+}
+
+const loopbackHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
+if (process.env.ATARASY_SYNTHETIC_REFERENCE !== "1") {
+  throw new Error("This hub serves synthetic fixtures only. Set ATARASY_SYNTHETIC_REFERENCE=1 for a local run.");
+}
+
+function configuredEngine(): URL {
+  try {
+    return new URL(process.env.VALENCE_ENGINE_URL ?? "");
+  } catch {
+    throw new Error("Set VALENCE_ENGINE_URL to the engine's base URL.");
+  }
+}
+
+const engine = configuredEngine();
+if (
+  !["localhost", "127.0.0.1"].includes(engine.hostname) || (engine.protocol !== "http:" && engine.protocol !== "https:") ||
+  engine.username || engine.password || engine.search || engine.hash
+) {
+  throw new Error("VALENCE_ENGINE_URL must be a loopback HTTP or HTTPS URL without credentials, query or fragment.");
+}
+const referenceToken = requireReferenceToken(process.env.VALENCE_REFERENCE_TOKEN);
+const enginePrefix = engine.pathname.replace(/\/+$/, "");
+if (!/^(?:\/[A-Za-z0-9_.~-]+)*$/.test(enginePrefix)) {
+  throw new Error("VALENCE_ENGINE_URL must use simple path segments in its base URL.");
 }
 
 /**
@@ -55,8 +80,118 @@ if (!built.success) {
 const script = await built.outputs[0]!.text();
 const page = await Bun.file(join(here, "client", "index.html")).text();
 
+const responseHeaders = {
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+};
+const jsonHeaders = {
+  ...responseHeaders,
+  "content-type": "application/json; charset=utf-8",
+  "content-security-policy": "sandbox; default-src 'none'; frame-ancestors 'none'",
+};
 const json = (body: unknown, status = 200) =>
-  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  new Response(JSON.stringify(body), { status, headers: jsonHeaders });
+const utf8 = new TextDecoder("utf-8", { fatal: true });
+
+function jsonObject(bytes: Uint8Array<ArrayBuffer>, disallowedText?: string): Record<string, unknown> | undefined {
+  try {
+    const source = utf8.decode(bytes);
+    if (disallowedText && source.includes(disallowedText)) return;
+    const value: unknown = JSON.parse(source);
+    if (typeof value === "object" && value !== null && !Array.isArray(value)) return value as Record<string, unknown>;
+  } catch {
+    // A malformed body has no object to forward.
+  }
+}
+
+const maxRequestBytes = 1_048_576;
+const maxResponseBytes = 8_388_608;
+const maxTargetComponentLength = 8_192;
+const maxInFlight = 32;
+const responseChunkBytes = 65_536;
+const deliveryTimeoutMs = 15_000;
+let inFlight = 0;
+
+function deliverJson(bytes: Uint8Array<ArrayBuffer>, status: number, signal: AbortSignal, release: () => void): Response {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(deliveryTimeoutMs)]);
+  const length = bytes.byteLength;
+  let pending: Uint8Array<ArrayBuffer> | undefined = bytes;
+  let offset = 0;
+  let controller: ReadableStreamDefaultController<Uint8Array<ArrayBuffer>>;
+
+  function finish() {
+    pending = undefined;
+    deadline.removeEventListener("abort", abort);
+    release();
+  }
+
+  function abort() {
+    controller.error(deadline.reason);
+    finish();
+  }
+
+  // A slow socket keeps its slot. Copy each chunk so a queued write cannot retain the whole validated body.
+  const body = new ReadableStream<Uint8Array<ArrayBuffer>>({
+    start(streamController) {
+      controller = streamController;
+      if (deadline.aborted) abort();
+      else deadline.addEventListener("abort", abort, { once: true });
+    },
+    pull(streamController) {
+      if (!pending) return;
+      const end = Math.min(offset + responseChunkBytes, length);
+      streamController.enqueue(pending.slice(offset, end));
+      offset = end;
+      if (offset === length) {
+        streamController.close();
+        finish();
+      }
+    },
+    cancel: finish,
+  }, { highWaterMark: 0 });
+  return new Response(body, { status, headers: jsonHeaders });
+}
+
+class BodyLimitExceeded extends Error {}
+
+async function boundedBody(
+  body: ReadableStream<Uint8Array> | null,
+  limit: number,
+  signal: AbortSignal,
+): Promise<Uint8Array<ArrayBuffer>> {
+  signal.throwIfAborted();
+  if (!body) return new Uint8Array();
+  const reader = body.getReader();
+  const cancel = () => { void reader.cancel(signal.reason).catch(() => {}); };
+  // Keep memory proportional to the bytes received even if the stream yields tiny chunks.
+  let bytes = new Uint8Array(0);
+  let size = 0;
+  let complete = false;
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      const nextSize = size + value.byteLength;
+      if (nextSize > limit) throw new BodyLimitExceeded();
+      if (nextSize > bytes.byteLength) {
+        const grown = new Uint8Array(Math.min(limit, Math.max(nextSize, bytes.byteLength * 2)));
+        grown.set(bytes.subarray(0, size));
+        bytes = grown;
+      }
+      bytes.set(value, size);
+      size = nextSize;
+    }
+    complete = true;
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    if (!complete && !signal.aborted) cancel();
+    reader.releaseLock();
+  }
+  return bytes.subarray(0, size);
+}
 
 /**
  * §13.2, §16, question 55. The one name a member's key is registered under,
@@ -127,7 +262,12 @@ const MEMBER_NAME = /^key:[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
  * comfortable half of the accounting.
  */
 function carries(method: string, path: string): boolean {
-  const parts = path.split("/").filter(Boolean);
+  const parts = path.slice(1).split("/");
+  // Valence decodes household and mandate references, but uses offer IDs verbatim.
+  const referenceIndex = parts[0] === "households" ? 1 : parts[0] === "_node" ? 2 : -1;
+  if (parts.some((part, index) => index === referenceIndex
+    ? !/^(?:[A-Za-z0-9_.~:-]|%3a)+$/i.test(part)
+    : !/^[A-Za-z0-9_.~-]+$/.test(part))) return false;
   if (method === "POST" && parts.length === 1 && parts[0] === "_identities") return true;
   if (method === "GET" && parts.length === 1 && parts[0] === "offers") return true;
   if (method === "GET" && parts.length === 3 && parts[0] === "offers" && parts[2] === "approval") return true;
@@ -164,10 +304,8 @@ function carries(method: string, path: string): boolean {
   if (method === "POST" && parts.length === 2 && parts[0] === "_node" && parts[1] === "mandates") return true;
   if (method === "GET" && parts.length === 3 && parts[0] === "_node" && parts[1] === "mandates") return true;
   // §14.3. A member's own "Leave this host": what would block it, and the
-  // deletion itself. Safe to carry unauthenticated for the same reason the
-  // rest of this list is: the engine verifies the household's own signature
-  // over the deletion (`hub/leave.ts`), and reading what blocks it names
-  // nothing the household's own export beside it does not already carry.
+  // deletion itself. The engine verifies the deletion signature. The read
+  // only belongs on the synthetic reference path until the engine authorises it.
   if (method === "GET" && parts.length === 3 && parts[0] === "households" && parts[2] === "leave") return true;
   if (method === "POST" && parts.length === 3 && parts[0] === "households" && parts[2] === "leave") return true;
   // Clause 43. Offered before deleting, so a member can keep a copy of what
@@ -181,67 +319,147 @@ function carries(method: string, path: string): boolean {
 
 export async function handle(request: Request): Promise<Response> {
   const url = new URL(request.url);
-  if (url.pathname === "/" || url.pathname === "/index.html") {
-    return new Response(page, { headers: { "content-type": "text/html; charset=utf-8" } });
+  // A loopback listener can still receive browser requests made from another origin.
+  const origin = request.headers.get("origin");
+  const site = request.headers.get("sec-fetch-site");
+  const host = request.headers.get("host")?.toLowerCase();
+  const defaultPort = url.protocol === "https:" ? "443" : "80";
+  const validHost = host === undefined || host === url.host || (!url.port && host === `${url.host}:${defaultPort}`);
+  if (
+    !loopbackHosts.has(url.hostname) || !validHost ||
+    (origin !== null && origin !== url.origin) || (site !== null && site !== "same-origin" && site !== "none") ||
+    ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "via"].some(name => request.headers.has(name))
+  ) {
+    return json({ error: "local_reference_only" }, 403);
   }
-  if (url.pathname === "/app.js") {
-    return new Response(script, { headers: { "content-type": "text/javascript; charset=utf-8" } });
+  if (request.method === "GET" || request.method === "HEAD") {
+    const read = request.method === "GET";
+    if (url.pathname === "/" || url.pathname === "/index.html") {
+      return new Response(read ? page : null, { headers: {
+        ...responseHeaders,
+        "content-type": "text/html; charset=utf-8",
+        "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      } });
+    }
+    if (url.pathname === "/app.js") {
+      return new Response(read ? script : null, { headers: { ...responseHeaders, "content-type": "text/javascript; charset=utf-8" } });
+    }
+    if (url.pathname === "/favicon.ico") return new Response(null, { status: 204, headers: responseHeaders });
+    if (url.pathname === "/config") return json(read ? { presenters } : undefined);
   }
-  if (url.pathname === "/favicon.ico") {
-    return new Response(null, { status: 204 });
+
+  if (!url.pathname.startsWith("/api/")) return json({ error: "not_found", message: "no such page" }, 404);
+  const path = url.pathname.slice(4);
+  if (path.length > maxTargetComponentLength) return json({ error: "path_too_large" }, 414);
+  if (!carries(request.method, path)) {
+    return json({ error: "not_carried", message: "this hub carries the screen's own calls and no others" }, 404);
   }
-  if (url.pathname === "/config") {
-    return json({ presenters });
+  if (url.search.length > maxTargetComponentLength) return json({ error: "query_too_large" }, 414);
+  let search = "";
+  if (path === "/offers") {
+    const query = url.searchParams;
+    const household = query.get("household");
+    const presenter = query.get("presenter");
+    if (query.size !== 2 || !household || !presenter) return json({ error: "invalid_query" }, 400);
+    search = new URLSearchParams({ household, presenter }).toString();
+  } else if (url.search) {
+    return json({ error: "invalid_query" }, 400);
   }
-  if (url.pathname.startsWith("/api/")) {
-    const path = url.pathname.slice(4);
-    if (!carries(request.method, path)) {
-      return json({ error: "not_carried", message: "this hub carries the screen's own calls and no others" }, 404);
-    }
-    let body: ArrayBuffer | string | undefined;
-    if (request.method !== "GET" && request.method !== "HEAD") {
-      body = await request.arrayBuffer();
-    }
-    // A key is registered under a name this hub issues, and never as one an
-    // identity root endorsed: `attested` is clause 2's root speaking, not a
-    // browser's. Without this the page could take a presenter's name.
-    if (path === "/_identities") {
-      let raw: { key?: unknown; public_key?: unknown };
-      try {
-        raw = JSON.parse(new TextDecoder().decode(body as ArrayBuffer)) as typeof raw;
-      } catch {
-        return json({ error: "malformed", message: "an identity is a JSON object" }, 400);
-      }
-      if (typeof raw.key !== "string" || !MEMBER_NAME.test(raw.key)) {
-        return json({ error: "not_this_name", message: "this hub registers a key under a name it issued" }, 400);
-      }
-      if (typeof raw.public_key !== "string") {
-        return json({ error: "malformed", message: "public_key must be a PEM" }, 400);
-      }
-      body = JSON.stringify({ key: raw.key, public_key: raw.public_key, attested: false });
-    }
-    const target = `${engine}${path}${url.search}`;
-    const headers: Record<string, string> = { "user-agent": "atarasy/0.0.0" };
-    const contentType = request.headers.get("content-type");
-    if (contentType) headers["content-type"] = contentType;
-    if (typeof body === "string") headers["content-type"] = "application/json";
-    let upstream: Response;
-    try {
-      upstream = await fetch(target, { method: request.method, headers, body });
-    } catch {
-      // The member is told that nothing answered, and not where. The internal
-      // address of an engine is an operator's fact, and printing it into a
-      // failure card put it on a screen anybody who can open the page reads.
-      return json({ error: "engine_unreachable", message: "the engine did not answer" }, 502);
-    }
-    return new Response(await upstream.arrayBuffer(), {
-      status: upstream.status,
-      headers: { "content-type": upstream.headers.get("content-type") ?? "application/json" },
+  if (inFlight >= maxInFlight) return json({ error: "hub_busy" }, 503);
+
+  inFlight++;
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    inFlight--;
+  };
+  let sending = false;
+  try {
+    return await carry(request, path, search, (bytes, status) => {
+      const response = deliverJson(bytes, status, request.signal, release);
+      sending = true;
+      return response;
     });
+  } finally {
+    if (!sending) release();
   }
-  return json({ error: "not_found", message: "no such page" }, 404);
 }
 
-const port = Number(process.env.PORT ?? 8790);
-Bun.serve({ port, fetch: handle });
-console.log(`atarasy listening on http://localhost:${port}, asking ${engine} for ${presenters.join(", ")}`);
+async function carry(
+  request: Request,
+  path: string,
+  search: string,
+  deliver: (bytes: Uint8Array<ArrayBuffer>, status: number) => Response,
+): Promise<Response> {
+  const timeout = AbortSignal.timeout(15_000);
+  const signal = AbortSignal.any([request.signal, timeout]);
+  let body: Uint8Array<ArrayBuffer> | string | undefined;
+  if (request.method !== "GET") {
+    try {
+      body = await boundedBody(request.body, maxRequestBytes, signal);
+    } catch (error) {
+      if (error instanceof BodyLimitExceeded) return json({ error: "body_too_large" }, 413);
+      if (timeout.aborted) return json({ error: "request_timeout" }, 408);
+      return json({ error: "malformed", message: "could not read the request body" }, 400);
+    }
+  }
+
+  if (path === "/_identities") {
+    const raw = body instanceof Uint8Array ? jsonObject(body) : undefined;
+    if (!raw) {
+      return json({ error: "malformed", message: "an identity is a JSON object" }, 400);
+    }
+    if (typeof raw.key !== "string" || !MEMBER_NAME.test(raw.key)) {
+      return json({ error: "not_this_name", message: "this hub registers a key under a name it issued" }, 400);
+    }
+    if (typeof raw.public_key !== "string") {
+      return json({ error: "malformed", message: "public_key must be a PEM" }, 400);
+    }
+    // Attestation belongs to an identity root. An open registration cannot set it.
+    body = JSON.stringify({ key: raw.key, public_key: raw.public_key, attested: false });
+  }
+
+  const target = new URL(engine);
+  target.pathname = enginePrefix + path;
+  target.search = search;
+  const headers = new Headers({ "user-agent": "atarasy/0.0.0", accept: "application/json" });
+  headers.set(referenceTokenHeader, referenceToken);
+  const contentType = request.headers.get("content-type");
+  if (contentType) headers.set("content-type", contentType);
+  if (typeof body === "string") headers.set("content-type", "application/json");
+
+  try {
+    const upstream = await fetch(target, {
+      method: request.method,
+      headers,
+      body,
+      redirect: "error",
+      signal,
+    });
+    if (upstream.status === 204 || upstream.status === 205) {
+      return new Response(null, { status: upstream.status, headers: responseHeaders });
+    }
+    const mime = upstream.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+    if (mime !== "application/json") {
+      void upstream.body?.cancel().catch(() => {});
+      return json({ error: "engine_response_unknown" }, 502);
+    }
+    const bytes = await boundedBody(upstream.body, maxResponseBytes, signal);
+    if (!jsonObject(bytes, referenceToken)) return json({ error: "engine_response_unknown" }, 502);
+    return deliver(bytes, upstream.status);
+  } catch {
+    // The engine might already have applied a write before the connection failed.
+    return json({ error: request.method === "GET" ? "engine_unreachable" : "engine_response_unknown", message: "the engine did not answer" }, 502);
+  }
+}
+
+if (import.meta.main) {
+  const port = Number(process.env.PORT ?? 8790);
+  const hostname = process.env.ATARASY_LISTEN_HOST ?? "127.0.0.1";
+  if (hostname !== "127.0.0.1" && hostname !== "::1") {
+    throw new Error("ATARASY_LISTEN_HOST must be 127.0.0.1 or ::1.");
+  }
+  Bun.serve({ hostname, port, fetch: handle, maxRequestBodySize: maxRequestBytes, idleTimeout: 20 });
+  console.log(`atarasy listening on port ${port}, asking the configured engine for offers`);
+}

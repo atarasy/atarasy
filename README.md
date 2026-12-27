@@ -23,15 +23,18 @@ This hub, the [iOS client](ios/README.md) and the [Android client](android/READM
 
 The iOS app is in TestFlight, internal group only, build 1.0 (5). The pilot is one device per household: a second device or a reinstall reaches a locked private-node screen by design (vault `81`). A second option, deriving the ledger key from the passkey, is to be measured by the procedure in vault `81` §6 before anything is built; the two-device measurement has not yet run.
 
-## Running it
+## Running the synthetic reference Hub
 
 ```
-VALENCE_ENGINE_URL=http://localhost:8787 VALENCE_PRESENTERS=reference-merchant bun run src/server.ts
+ATARASY_SYNTHETIC_REFERENCE=1 VALENCE_ENGINE_URL=http://localhost:8787 VALENCE_PRESENTERS=reference-merchant bun run src/server.ts
 ```
 
 | Variable | What |
 |---|---|
-| `VALENCE_ENGINE_URL` | the engine this hub asks for offers and sends decisions to |
+| `ATARASY_SYNTHETIC_REFERENCE` | set to `1` for the synthetic reference hub |
+| `VALENCE_ENGINE_URL` | a loopback HTTP or HTTPS engine containing only synthetic data |
+| `VALENCE_REFERENCE_TOKEN` | the same 64-character lowercase hexadecimal token for the engine, Hub and sample publisher. Supply it as a server-side environment variable |
+| `ATARASY_LISTEN_HOST` | defaults to `127.0.0.1`; set to `::1` for IPv6 loopback |
 | `VALENCE_PRESENTERS` | the presenters it asks, comma separated. Clause 8: an engine lists offers per presenter and never a household's union, so the union is made here, on the person's side. A deployment reads these from the registry (§17); the reference is told them |
 | `PORT` | default 8790 |
 
@@ -41,13 +44,21 @@ Open the page, name a household, create a passkey. The page then shows the two r
 
 ## Running it locally (OPS-01)
 
+The reference hub requires a loopback listener and upstream. Keep its engine on synthetic data, and run the hub directly from the browser without a reverse proxy or tunnel. A publicly reachable member deployment requires gateway and engine authorisation for member-specific resources.
+
 The member track with no production account: no Stripe, no WorkOS, no `api-dev`. The engine runs in memory and this hub runs on `localhost`; nothing here reads the Vox workbench or the member API (see the last paragraph below).
 
-Pin Bun to 1.2.19 (`bun --version`) in every repository — [`atarasy/valence`](https://github.com/atarasy/valence), `atarasy/atarasy` (this one), [`atarasy/ataraxia`](https://github.com/atarasy/ataraxia) and [`VoxTechnologies/vox`](https://github.com/VoxTechnologies/vox) (private) — and use `bun install --frozen-lockfile` in each package that has a committed lockfile: a newer Bun rewrites `bun.lock`, which is a change to the repository and not one to commit. `valence/engine` has no committed lockfile (its own README says so); use plain `bun install` there.
+Use Bun 1.4.5 or newer for Atarasy. The hub checks this minimum at startup. Use `bun install --frozen-lockfile` in Atarasy and follow the sibling repositories' own runtime and install requirements.
 
-On a machine with no Bun installed, `curl -fsSL https://bun.sh/install.sh | bash -s -- bun-v1.2.19` installs that version directly. On a machine that already has a different Bun on `PATH`, that installer replaces it; instead download the release zip for the platform from the [bun-v1.2.19 release](https://github.com/oven-sh/bun/releases/tag/bun-v1.2.19) (`bun-darwin-aarch64.zip`, `bun-darwin-x64.zip` or `bun-linux-x64.zip`), unpack it into a directory such as `.bun-1.2.19`, and put that directory first on `PATH`, leaving the machine's own Bun untouched.
+Download the archive for your platform from a [Bun security release](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5), verify its published checksum and place the extracted binary on your PATH.
 
 Clone the four repositories side by side in one parent directory of your choosing (for example `~/Documents/GitHub`, or a fresh directory made for a walkthrough); each checkout keeps its own repository's name (`valence`, `atarasy`, `ataraxia`, `vox`). This repository's `bun test` looks for the engine at `../valence/engine` unless `VALENCE_ENGINE_DIR` says otherwise.
+
+Generate a fresh token for the scratch environment. Use the same value in the three server-side commands that follow. Launching the engine and Hub as child processes of the shell holding this variable lets both inherit it.
+
+```
+export VALENCE_REFERENCE_TOKEN="$(openssl rand -hex 32)"
+```
 
 Start the engine, from the `valence` checkout's `engine/`:
 
@@ -60,7 +71,7 @@ VALENCE_EXPLORATION_RATE=0.2 VALENCE_RECOVERY_GRACE_DAYS=3 VALENCE_RP_ID=localho
 
 ```
 bun install --frozen-lockfile
-VALENCE_ENGINE_URL=http://localhost:8787 VALENCE_PRESENTERS=sample-presenter bun run src/server.ts
+ATARASY_SYNTHETIC_REFERENCE=1 VALENCE_ENGINE_URL=http://localhost:8787 VALENCE_PRESENTERS=sample-presenter bun run src/server.ts
 ```
 
 Open `http://localhost:8790`, name a household and create a passkey (a platform authenticator such as Touch ID; a person has to be at the device for this step). The page then shows the household id. With both running, put a sample offer in front of that household:

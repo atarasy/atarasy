@@ -50,8 +50,8 @@ object MemberAuthenticationWire {
     }
 
     fun verificationBody(ceremony: MemberCeremony, responseJson: String): ByteArray {
-        val response = objectValue(responseJson)
         if (responseJson.toByteArray().size > 1_048_576) throw MemberFailure.Malformed
+        val response = objectValue(responseJson)
         return buildJsonObject { put("id", JsonPrimitive(ceremony.id)); put("response", response) }.toString().toByteArray()
     }
 
@@ -98,7 +98,10 @@ object MemberAuthenticationWire {
         if (!Regex("^[A-Za-z0-9_-]{43}$").matches(value.string("challenge"))) throw MemberFailure.Malformed
         val timeout = value.long("timeout"); if (timeout !in 1..3_600_000) throw MemberFailure.Malformed
     }
-    private fun objectValue(text: String): JsonObject = try { json.parseToJsonElement(text).jsonObject } catch (_: Exception) { throw MemberFailure.Malformed }
+    private fun objectValue(text: String): JsonObject {
+        checkJsonStructure(text)
+        return try { json.parseToJsonElement(text).jsonObject } catch (_: Exception) { throw MemberFailure.Malformed }
+    }
     private fun JsonObject.string(key: String): String = getValue(key).jsonPrimitive.let { if (!it.isString) throw MemberFailure.Malformed; it.content }
     private fun JsonObject.long(key: String): Long = getValue(key).jsonPrimitive.let { if (it.isString) throw MemberFailure.Malformed; try { it.long } catch (_: Exception) { throw MemberFailure.Malformed } }
     private fun base64url(value: String) = value.isNotEmpty() && Regex("^[A-Za-z0-9_-]+$").matches(value)
@@ -106,6 +109,7 @@ object MemberAuthenticationWire {
 
     /** Returns the original object substring so Credential Manager receives server whitespace and ordering unchanged. */
     internal fun rawObjectMember(text: String, wanted: String): String? {
+        if (wanted == "publicKey") checkJsonStructure(text, uniqueKeys = true)
         var index = skipSpace(text, 0); if (index >= text.length || text[index++] != '{') return null
         while (true) {
             index = skipSpace(text, index); if (index >= text.length || text[index] == '}') return null
@@ -116,6 +120,40 @@ object MemberAuthenticationWire {
             if (key == wanted) return text.substring(start, end)
             index = skipSpace(text, end); if (index >= text.length || text[index] != ',') return null; index++
         }
+    }
+    /** Bounds the tree parser's recursion and rejects ambiguous raw credential options. */
+    internal fun checkJsonStructure(text: String, uniqueKeys: Boolean = false) {
+        val frames = CharArray(64)
+        val names = if (uniqueKeys) arrayOfNulls<MutableSet<String>>(frames.size) else null
+        var depth = 0
+        var index = 0
+        while (index < text.length) {
+            when (val ch = text[index]) {
+                '"' -> {
+                    val end = stringEnd(text, index) ?: throw MemberFailure.Malformed
+                    val keys = if (depth > 0) names?.get(depth - 1) else null
+                    if (keys != null && text.getOrNull(skipSpace(text, end)) == ':') {
+                        val key = try { json.parseToJsonElement(text.substring(index, end)).jsonPrimitive.content }
+                        catch (_: Exception) { throw MemberFailure.Malformed }
+                        if (!keys.add(key)) throw MemberFailure.Malformed
+                    }
+                    index = end
+                    continue
+                }
+                '{', '[' -> {
+                    if (depth == frames.size) throw MemberFailure.Malformed
+                    frames[depth] = if (ch == '{') '}' else ']'
+                    if (names != null) names[depth] = if (ch == '{') mutableSetOf() else null
+                    depth++
+                }
+                '}', ']' -> {
+                    if (depth == 0 || frames[depth - 1] != ch) throw MemberFailure.Malformed
+                    depth--
+                }
+            }
+            index++
+        }
+        if (depth != 0) throw MemberFailure.Malformed
     }
     private fun skipSpace(text: String, from: Int): Int { var i = from; while (i < text.length && text[i] in " \t\r\n") i++; return i }
     private fun stringEnd(text: String, from: Int): Int? {

@@ -68,7 +68,7 @@ public extension MemberClient {
     }
 }
 
-private enum PrivateNodeCodec {
+enum PrivateNodeCodec {
     private static func canonicalArray(_ values: [String]) -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
@@ -183,7 +183,22 @@ public actor MemberPrivateNode {
     public func installRecoveredKey(_ key: Data, session: MemberSessionInfo) async throws {
         guard state == .recoveryRequired, key.count == 32 else { throw MemberFailure.storage }
         let index = try await service.privateNodeRecords(); guard !index.records.isEmpty else { throw MemberFailure.storage }
-        let codec = try MemberPrivateNodeCrypto(key: key); try verify(index.records, codec: codec, household: session.household)
+        try installVerifiedKey(key, records: index.records, session: session)
+    }
+    func installImportedKey(_ move: MemberPrivateNodeMove, session: MemberSessionInfo) async throws {
+        let scope = PrivateNodeCodec.scope(environment: environment, household: session.household)
+        guard !move.target.isEmpty else { throw MemberFailure.scopeMismatch }
+        let index = try await service.privateNodeRecords()
+        // The destination can assign its own timestamps. IDs, revisions and sealed contents must match.
+        guard index.records.elementsEqual(move.target, by: {
+            $0.id == $1.id && $0.revision == $1.revision && $0.envelope == $1.envelope
+        }) else { throw MemberFailure.scopeMismatch }
+        guard try vault.key(scope: scope, create: false) == nil else { throw MemberFailure.storage }
+        try installVerifiedKey(move.key, records: index.records, session: session)
+    }
+    private func installVerifiedKey(_ key: Data, records: [MemberPrivateNodeRecord], session: MemberSessionInfo) throws {
+        let codec = try MemberPrivateNodeCrypto(key: key)
+        try verify(records, codec: codec, household: session.household)
         try vault.install(key: key, scope: PrivateNodeCodec.scope(environment: environment, household: session.household))
         self.session = session; crypto = codec; state = .ready
     }

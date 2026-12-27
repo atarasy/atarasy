@@ -100,6 +100,8 @@
     <string name="account_sharing">Sharing</string>
     <string name="account_your_data">Your data</string>
     <string name="account_sign_out">Sign out</string>
+    <string name="account_sign_out_pending">Signing out…</string>
+    <string name="account_sign_out_unconfirmed">The host did not confirm sign-out. The account is locked on this device.</string>
     <string name="account_delete_account">Delete account</string>
     <string name="account_about_this_account">About this account</string>
     <string name="account_reference_label">Account reference, for support</string>

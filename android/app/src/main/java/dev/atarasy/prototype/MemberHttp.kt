@@ -57,15 +57,19 @@ class UrlConnectionMemberHttpTransport internal constructor(
             connection.setRequestProperty("Cache-Control", "no-store")
             request.token?.let { connection.setRequestProperty("Authorization", "Bearer $it") }
             request.body?.let { body ->
-                require(body.size <= 1_048_576)
+                val maximumRequestBytes = if (request.path == "/member/host-move/import") 6_000_000 else 1_048_576
+                require(body.size <= maximumRequestBytes)
                 connection.doOutput = true
                 connection.setRequestProperty("Content-Type", "application/json")
                 connection.setFixedLengthStreamingMode(body.size)
                 connection.outputStream.use { it.write(body) }
             }
             val status = connection.responseCode
+            val responseLimit = if (request.path == "/member/host-move/export" && request.body != null && status == 201) {
+                maxOf(maximumResponseBytes, 8_000_000)
+            } else maximumResponseBytes
             val declaredLength = connection.getHeaderFieldLong("Content-Length", -1)
-            require(declaredLength <= maximumResponseBytes)
+            require(declaredLength <= responseLimit)
             val source = if (status >= 400) connection.errorStream else connection.inputStream
             val responseBody = if (source == null) ByteArray(0) else source.use { input ->
                 val output = ByteArrayOutputStream()
@@ -73,7 +77,7 @@ class UrlConnectionMemberHttpTransport internal constructor(
                 while (true) {
                     val count = input.read(buffer)
                     if (count < 0) break
-                    require(output.size() + count <= maximumResponseBytes)
+                    require(output.size() + count <= responseLimit)
                     output.write(buffer, 0, count)
                 }
                 output.toByteArray()

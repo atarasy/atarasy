@@ -312,9 +312,7 @@ private struct ReviewVault: MemberSessionVault {
         XCTAssertEqual(settled.charged, 1200)
         XCTAssertNil(read)
     }
-    /// A corrections body whose net does not match its own arithmetic is refused, and the
-    /// refusal is swallowed the same way any other corrections failure is: as "none to show".
-    func testCorrectionsWithMismatchedArithmeticIsTreatedAsNoneToShow() async throws {
+    func testCorrectionsWithMismatchedNetOrBaseChargeAreTreatedAsNoneToShow() async throws {
         var detailValue = try reviewValue("physical-detail"); detailValue["state"] = "settled"
         let detail = try MemberOfferDetail.decode(JSONSerialization.data(withJSONObject: detailValue), expectedID: detailValue["id"] as! String, household: "detail-house")
         let url = Bundle.module.url(forResource: "member-operation-runtime", withExtension: "json", subdirectory: "Fixtures")!
@@ -330,11 +328,17 @@ private struct ReviewVault: MemberSessionVault {
             ]],
             "net": 999, // 1200 - 400 = 800, not 999
         ]
-        let transport = RoutedReviewTransport(settlement: try JSONSerialization.data(withJSONObject: receipt), corrections: try JSONSerialization.data(withJSONObject: corrections))
-        let client = MemberClient(environment: try .init(name: "test", origin: URL(string: "https://unit.example")!), transport: transport, vault: ReviewVault(), now: { 1000 })
-        _ = try await client.restore(household: "detail-house")
-        guard case .settlement(_, let read, _) = try await client.review(detail: detail) else { return XCTFail("A settled box was reviewed as something to sign") }
-        XCTAssertNil(read)
+        var wrongBase = corrections
+        wrongBase["original"] = ["charged": 1000, "carriage": NSNull()]
+        wrongBase["net"] = 600
+        for value in [corrections, wrongBase] {
+            let transport = RoutedReviewTransport(settlement: try JSONSerialization.data(withJSONObject: receipt), corrections: try JSONSerialization.data(withJSONObject: value))
+            let client = MemberClient(environment: try .init(name: "test", origin: URL(string: "https://unit.example")!), transport: transport, vault: ReviewVault(), now: { 1000 })
+            _ = try await client.restore(household: "detail-house")
+            guard case .settlement(let settled, let read, _) = try await client.review(detail: detail) else { return XCTFail("A settled box was reviewed as something to sign") }
+            XCTAssertEqual(settled.charged, 1200)
+            XCTAssertNil(read)
+        }
     }
     /// An extra field this specification does not name is refused rather than silently kept.
     func testCorrectionsWithAnExtraFieldIsTreatedAsNoneToShow() async throws {

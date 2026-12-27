@@ -208,15 +208,34 @@ public final class ProtectedFileMemberOperationStore: MemberOperationStore, @unc
     public func removeAll(household: String) throws {
         try lock.withLock {
             let reference = scope(household)
-            for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) where url.pathExtension == "private" {
-                // The envelope names the scope in clear, so a journal whose key is
-                // already gone is still removed with the household it belongs to.
-                guard let data = try? Data(contentsOf: url),
-                      let envelope = try? JSONDecoder().decode(ProtectedOperationEnvelope.self, from: data),
-                      envelope.scope == reference else { continue }
-                try FileManager.default.removeItem(at: url)
+            var failed = false
+            do {
+                let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey])
+                for file in files where file.pathExtension == "private" || file.pathExtension == "json" {
+                    let id = file.deletingPathExtension().lastPathComponent
+                    guard UUID(uuidString: id)?.uuidString.lowercased() == id else { continue }
+                    do {
+                        let attributes = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                        guard attributes.isRegularFile == true, let size = attributes.fileSize, (1...524_288).contains(size) else { throw MemberFailure.storage }
+                        let data = try Data(contentsOf: file)
+                        let belongsToHousehold: Bool
+                        if file.pathExtension == "private" {
+                            let envelope = try JSONDecoder().decode(ProtectedOperationEnvelope.self, from: data)
+                            belongsToHousehold = envelope.profile == "atarasy.private-operation.1" && envelope.scope == reference
+                        } else {
+                            let legacy = try JSONDecoder().decode(MemberOperationHandle.self, from: data)
+                            belongsToHousehold = legacy.id == id && legacy.origin == environment.origin
+                                && legacy.environment.utf8.elementsEqual(environment.name.utf8)
+                                && legacy.household.utf8.elementsEqual(household.utf8)
+                        }
+                        if belongsToHousehold { try FileManager.default.removeItem(at: file) }
+                    } catch { failed = true }
+                }
+            } catch {
+                failed = true
             }
-            try vault.forget(scope: reference)
+            do { try vault.forget(scope: reference) } catch { failed = true }
+            if failed { throw MemberFailure.storage }
         }
     }
     public func load(id: String) throws -> MemberOperationHandle? { try lock.withLock { try read(id) } }

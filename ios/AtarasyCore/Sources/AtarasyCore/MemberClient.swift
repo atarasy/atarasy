@@ -26,6 +26,12 @@ public actor MemberClient {
         try vault.remove(environment: environment, household: expected.household)
         generation &+= 1; self.active = nil; mandateReview = nil; mandateChangeReview = nil
     }
+    public func removeDeletedSession(household: String) async throws {
+        if active == nil || active.map({ same($0.info.household, household) }) == true {
+            generation &+= 1; active = nil; mandateReview = nil; mandateChangeReview = nil
+        }
+        try vault.remove(environment: environment, household: household)
+    }
     private func same(_ a: String, _ b: String) -> Bool { Data(a.utf8) == Data(b.utf8) }
     private func live(_ expiry: Int64) -> Bool { expiry > now() && expiry <= 9_007_199_254_740_991 }
     private func valid(_ info: MemberSessionInfo) -> Bool {
@@ -141,13 +147,16 @@ public actor MemberClient {
             return .revoked
         } catch { throw MemberFailure.remoteLogoutUnconfirmed }
     }
-    func read(_ path: String, query: [URLQueryItem] = [], body: Data? = nil) async throws -> (MemberHTTPReply, MemberSessionInfo) {
+    func read(_ path: String, query: [URLQueryItem] = [], body: Data? = nil, terminalHousehold: String? = nil) async throws -> (MemberHTTPReply, MemberSessionInfo) {
         guard let session = active else { throw MemberFailure.expired }
+        if let terminalHousehold, !same(session.info.household, terminalHousehold) { throw MemberFailure.scopeMismatch }
         guard live(session.info.expiresAt) else {
             generation &+= 1; active = nil; try vault.remove(environment: environment, household: session.info.household); throw MemberFailure.expired
         }
         let started = generation
         let reply = try await send(path, query: query, body: body, token: session.token)
+        // A deletion receipt can still require local erasure after the session is locked.
+        if terminalHousehold != nil, reply.status == 200 { return (reply, session.info) }
         guard generation == started else { throw MemberFailure.superseded }
         guard live(session.info.expiresAt) else { active = nil; generation &+= 1; try vault.remove(environment: environment, household: session.info.household); throw MemberFailure.expired }
         if reply.status == 401 { active = nil; generation &+= 1; try vault.remove(environment: environment, household: session.info.household); throw MemberFailure.http(401) }
@@ -191,7 +200,7 @@ public actor MemberClient {
             guard same(session.household, detail.household), session.presenters.contains(where: { same($0, detail.presenter) }) else { throw MemberFailure.scopeMismatch }
             let receipt = try ReferenceResponseReader.settlement(status: reply.status, contentType: reply.contentType, data: reply.data, expectedOffer: detail.id)
             guard same(receipt.payer, detail.household), same(receipt.signedBy, detail.presenter) else { throw MemberFailure.scopeMismatch }
-            let corrections = await readCorrections(offerID: detail.id, household: detail.household, presenter: detail.presenter)
+            let corrections = await readCorrections(offerID: detail.id, household: detail.household, presenter: detail.presenter, charged: receipt.charged)
             return .settlement(receipt, corrections, detail.disclosures)
         }
         let (reply, session) = try await read("/offers/" + detail.id + (detail.binding == "physical" ? "/statement" : "/approval"))
@@ -223,11 +232,13 @@ public actor MemberClient {
     /// corrected), a malformed body or a scope mismatch is read as "nothing to show" and
     /// swallowed here: this screen's settlement must stand on its own even when the
     /// corrections read fails, so no failure of this call ever reaches the caller.
-    private func readCorrections(offerID: String, household: String, presenter: String) async -> MemberCorrections? {
+    private func readCorrections(offerID: String, household: String, presenter: String, charged: Int64) async -> MemberCorrections? {
         guard let (reply, session) = try? await read("/offers/" + offerID + "/corrections"),
-              same(session.household, household), session.presenters.contains(where: { same($0, presenter) })
+              same(session.household, household), session.presenters.contains(where: { same($0, presenter) }),
+              let corrections = try? ReferenceResponseReader.corrections(status: reply.status, contentType: reply.contentType, data: reply.data, expectedOffer: offerID),
+              corrections.original.charged == charged
         else { return nil }
-        return try? ReferenceResponseReader.corrections(status: reply.status, contentType: reply.contentType, data: reply.data, expectedOffer: offerID)
+        return corrections
     }
     public func mandate(id: String) async throws -> Mandate {
         try mandateIdentifier(id); let (reply, info) = try await read("/_node/mandates/" + id)
@@ -449,6 +460,7 @@ extension MemberClient {
         guard UUID(uuidString: change.id)?.uuidString.lowercased() == change.id,
               change.before.id == change.mandate.id,
               change.before.household == change.mandate.household,
+              (1..<Canonical.maximumInteger).contains(change.before.version),
               change.mandate.version == change.before.version + 1,
               ["pending", "effective", "cancelled", "stale"].contains(change.state),
               change.createdAt >= 0, change.updatedAt >= change.createdAt,

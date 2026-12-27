@@ -94,6 +94,8 @@
     <string name="account_sharing">情報の提供</string>
     <string name="account_your_data">データ</string>
     <string name="account_sign_out">サインアウト</string>
+    <string name="account_sign_out_pending">サインアウトしています…</string>
+    <string name="account_sign_out_unconfirmed">保管先でサインアウトできたか確認できませんでした。この端末ではアカウントをロックしました。</string>
     <string name="account_delete_account">アカウントを削除</string>
     <string name="account_about_this_account">このアカウントについて</string>
     <string name="account_reference_label">アカウント番号（サポート用）</string>

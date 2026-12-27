@@ -16,8 +16,6 @@
 "Permissions could not be checked. Refresh to see current access." = "許可を確認できませんでした。更新して現在の状態を確認してください。";
 "Recovery is complete. The separate notice was delivered." = "別の通知が届き、復旧が完了しました。";
 "Recovery is not complete. Your existing records have not been replaced." = "復旧は完了していません。いまの記録は置き換えていません。";
-"Recovery is set up with this device, your helper and the host." = "この端末、手助けする人、保管先の3者で復旧を設定しました。";
-"Recovery needs a separate notice channel and a different person to help." = "復旧には、別の通知手段と、別の手助けする人が必要です。";
 "Recovery status refreshed." = "復旧の状態を更新しました。";
 "Requests checked." = "依頼を確認しました。";
 "Requests could not be checked. Refresh to try again." = "依頼を確認できませんでした。更新してもう一度お試しください。";
@@ -66,8 +64,9 @@
 "We could not read the result. Check again later, and do not send it again." = "結果を読み込めませんでした。時間をおいて確認し、送り直さないでください。";
 "We could not read the result. Check again later. A statement signed with another passkey cannot be read here. Do not sign this one again." = "結果を読み込めませんでした。時間をおいて確認してください。別のパスキーで署名した明細はここでは読めません。同じ明細に署名し直さないでください。";
 "You have been signed out. Sign in again." = "サインアウトされました。もう一度サインインしてください。";
-"Your account and everything stored for it have been deleted. This device is signed out." = "アカウントと保管していたデータを削除しました。この端末はサインアウトしています。";
-"Your approval was recorded. It gives no access to everyday records." = "承認を記録しました。普段の記録を見る権限にはなりません。";
+"Your host confirmed the deletion. Cleanup on this device is pending." = "接続先でアカウントの削除が確認できました。この端末のデータ消去は完了していません。";
+"Your account was deleted at the host. This app cleared its local account data." = "接続先でアカウントを削除し、このアプリに保存していたアカウントデータを消去しました。";
+"Device cleanup could not be finished. Try cleaning up this device again." = "この端末のデータを消去できませんでした。もう一度お試しください。";
 "Your copy is ready to save." = "保存用のコピーができました。";
 "Your data has moved. Sign in at the new host." = "データの移動が終わりました。移動先でサインインしてください。";
 "Your decision was cancelled. Refresh the proposal before choosing again." = "決定を取り消しました。もう一度選ぶ前にご提案を更新してください。";

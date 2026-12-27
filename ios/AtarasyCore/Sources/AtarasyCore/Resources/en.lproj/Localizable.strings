@@ -16,8 +16,6 @@
 "Permissions could not be checked. Refresh to see current access." = "Permissions could not be checked. Refresh to see current access.";
 "Recovery is complete. The separate notice was delivered." = "Recovery is complete. The separate notice was delivered.";
 "Recovery is not complete. Your existing records have not been replaced." = "Recovery is not complete. Your existing records have not been replaced.";
-"Recovery is set up with this device, your helper and the host." = "Recovery is set up with this device, your helper and the host.";
-"Recovery needs a separate notice channel and a different person to help." = "Recovery needs a separate notice channel and a different person to help.";
 "Recovery status refreshed." = "Recovery status refreshed.";
 "Requests checked." = "Requests checked.";
 "Requests could not be checked. Refresh to try again." = "Requests could not be checked. Refresh to try again.";
@@ -66,8 +64,9 @@
 "We could not read the result. Check again later, and do not send it again." = "We could not read the result. Check again later, and do not send it again.";
 "We could not read the result. Check again later. A statement signed with another passkey cannot be read here. Do not sign this one again." = "We could not read the result. Check again later. A statement signed with another passkey cannot be read here. Do not sign this one again.";
 "You have been signed out. Sign in again." = "You have been signed out. Sign in again.";
-"Your account and everything stored for it have been deleted. This device is signed out." = "Your account and everything stored for it have been deleted. This device is signed out.";
-"Your approval was recorded. It gives no access to everyday records." = "Your approval was recorded. It gives no access to everyday records.";
+"Your host confirmed the deletion. Cleanup on this device is pending." = "Your host confirmed the deletion. Cleanup on this device is pending.";
+"Your account was deleted at the host. This app cleared its local account data." = "Your account was deleted at the host. This app cleared its local account data.";
+"Device cleanup could not be finished. Try cleaning up this device again." = "Device cleanup could not be finished. Try cleaning up this device again.";
 "Your copy is ready to save." = "Your copy is ready to save.";
 "Your data has moved. Sign in at the new host." = "Your data has moved. Sign in at the new host.";
 "Your decision was cancelled. Refresh the proposal before choosing again." = "Your decision was cancelled. Refresh the proposal before choosing again.";

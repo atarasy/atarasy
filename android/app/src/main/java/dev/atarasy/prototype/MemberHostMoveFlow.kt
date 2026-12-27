@@ -51,14 +51,14 @@ class MemberHostMoveFlow(
             state = state.copy(phase = MemberHostMovePhase.IMPORTING)
             val receipt = targetService.import(archive, move.target); imported = true
             if (targetService.importStatus(archive.digest) != receipt) throw MemberFailure.ScopeMismatch
-            if (targetNode.open(target) != MemberPrivateNodeState.RECOVERY_REQUIRED) throw MemberFailure.ScopeMismatch
-            targetNode.installRecoveredKey(move.key, target)
+            targetNode.installImportedKey(move, target)
             state = state.copy(phase = MemberHostMovePhase.VERIFYING)
             val targetSurface = surface(targetOffers, targetReviews, target)
             val movedPermissions = targetPermissions.list()
             if (sourceSurface != targetSurface || originalPermissions.household != movedPermissions.household ||
                 originalPermissions.permissions != movedPermissions.permissions || movedPermissions.household != source.household) throw MemberFailure.ScopeMismatch
             val review = targetService.prepareImportAttestation(archive.digest)
+            if (review.receipt != receipt) throw MemberFailure.ScopeMismatch
             val proof = targetService.attest(review, authenticate(review.ceremony.publicKeyJson))
             exported = archive; attestation = proof
             state = MemberHostMoveState(

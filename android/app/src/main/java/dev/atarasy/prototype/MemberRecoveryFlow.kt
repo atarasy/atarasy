@@ -22,7 +22,6 @@ class MemberRecoveryFlow(
     private val privateNode: MemberPrivateNode,
     private val passkeys: PasskeyAuthorizer,
     private val vault: MemberRecoveryMaterialVault,
-    val noticeChannel: String?,
 ) {
     suspend fun refresh(): MemberRecoverySnapshot = MemberRecoverySnapshot(
         service.keyStatus(),
@@ -45,65 +44,10 @@ class MemberRecoveryFlow(
         }
     }
 
-    suspend fun configure(session: MemberSessionInfo, recoverer: String): MemberRecoveryActionResult = action {
-        val channel = noticeChannel?.takeIf { it.isNotBlank() }
-            ?: return@action MemberRecoveryActionResult.Failed(MemberFailure.Unavailable)
-        if (recoverer.isBlank() || recoverer == session.household) return@action MemberRecoveryActionResult.Failed(MemberFailure.Malformed)
-        val current = service.configuration()
-        val participant = service.participant(recoverer)
-        val key = privateNode.recoveryKey(session)
-        val shares = MemberRecoveryShares.split(key)
-        val epoch = (current.epoch ?: 0) + 1
-        if (epoch <= 0 || epoch > Canonical.MAXIMUM_INTEGER) throw MemberFailure.Malformed
-        val device = shares.single { it.participant == MemberRecoveryParticipant.DEVICE }
-        val recovererShare = shares.single { it.participant == MemberRecoveryParticipant.RECOVERER }
-        val host = shares.single { it.participant == MemberRecoveryParticipant.HOST }
-        val context = MemberRecoveryPacketContext("recoverer-share", session.household, recoverer, "configuration", epoch)
-        val draft = MemberRecoveryConfigurationDraft(
-            epoch,
-            recoverer,
-            MemberRecoveryShares.digest(key),
-            MemberPrivateNodeCodec.b64(host.bytes),
-            MemberRecoveryPackets.seal(recovererShare.bytes, participant.publicKey, context),
-            channel,
-        )
-        val prepared = service.prepareConfiguration(draft, participant.keyDigest)
-        when (val result = passkeys.authenticate(prepared.ceremony.publicKeyJson)) {
-            is PasskeyResult.Completed -> {
-                service.submitConfiguration(prepared, result.responseJson)
-                vault.saveDeviceShare(scope(session.household), epoch, device)
-                MemberRecoveryActionResult.Completed("Recovery was configured with this device, the named recoverer and the host.")
-            }
-            PasskeyResult.Cancelled -> MemberRecoveryActionResult.Cancelled
-            PasskeyResult.Unavailable -> MemberRecoveryActionResult.NoCredential
-            is PasskeyResult.Failed -> MemberRecoveryActionResult.Failed(MemberFailure.Unavailable)
-        }
-    }
-
     suspend fun beginLostDeviceRecovery(session: MemberSessionInfo): MemberRecoveryActionResult = action {
         val pair = vault.requesterKey(scope(session.household), create = true) ?: throw MemberFailure.Storage
         service.createRequest(pair.publicKey)
         MemberRecoveryActionResult.Completed("Waiting for the named recoverer and independent notice delivery.")
-    }
-
-    suspend fun approve(session: MemberSessionInfo, request: MemberRecoveryRequest): MemberRecoveryActionResult = action {
-        val packet = request.recovererPacket
-        if (request.recoverer != session.household || request.state != "pending" || packet == null) throw MemberFailure.ScopeMismatch
-        val pair = vault.agreementKey(scope(session.household), create = false) ?: throw MemberFailure.Storage
-        val inbound = MemberRecoveryPacketContext("recoverer-share", request.owner, request.recoverer, "configuration", request.epoch)
-        val recovererShare = MemberRecoveryShare(MemberRecoveryParticipant.RECOVERER, MemberRecoveryPackets.open(packet, pair, inbound))
-        val outbound = MemberRecoveryPacketContext("requester-release", request.owner, request.recoverer, request.id, request.epoch)
-        val release = MemberRecoveryPackets.seal(recovererShare.bytes, request.requesterPublicKey, outbound)
-        val prepared = service.prepareApproval(request.id, release)
-        when (val result = passkeys.authenticate(prepared.ceremony.publicKeyJson)) {
-            is PasskeyResult.Completed -> {
-                service.approve(prepared, result.responseJson)
-                MemberRecoveryActionResult.Completed("Recovery approval recorded. It grants no everyday record access.")
-            }
-            PasskeyResult.Cancelled -> MemberRecoveryActionResult.Cancelled
-            PasskeyResult.Unavailable -> MemberRecoveryActionResult.NoCredential
-            is PasskeyResult.Failed -> MemberRecoveryActionResult.Failed(MemberFailure.Unavailable)
-        }
     }
 
     suspend fun finish(session: MemberSessionInfo, request: MemberRecoveryRequest): MemberRecoveryActionResult = action {
@@ -125,6 +69,7 @@ class MemberRecoveryFlow(
     }
 
     private fun scope(household: String) = MemberPrivateNodeCodec.scope(environment, household)
+    fun removeAccountMaterial(household: String) = vault.removeAccountMaterial(scope(household))
 
     private suspend fun action(block: suspend () -> MemberRecoveryActionResult): MemberRecoveryActionResult = try {
         block()

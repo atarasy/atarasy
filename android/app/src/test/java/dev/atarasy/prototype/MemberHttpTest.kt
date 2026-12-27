@@ -76,4 +76,37 @@ class MemberHttpTest {
             assertEquals(true, oversized.disconnected)
         } finally { CookieHandler.setDefault(old) }
     }
+
+    @Test fun `only host move upload and successful export use archive limits`(): Unit = runBlocking {
+        val environment = MemberEnvironment.create("test", "https://unit.example")
+        val old = CookieHandler.getDefault()
+        CookieHandler.setDefault(null)
+        try {
+            val archive = ByteArray(1_048_577)
+            val body = "{}".toByteArray()
+            val importTransport = UrlConnectionMemberHttpTransport(environment, 1_000, 1_048_576) { url ->
+                FakeHttpConnection(url, 204, byteArrayOf())
+            }
+            assertEquals(204, importTransport.send(MemberHttpRequest("/member/host-move/import", body = archive)).status)
+            assertThrows(IllegalArgumentException::class.java) {
+                runBlocking { importTransport.send(MemberHttpRequest("/other", body = archive)) }
+            }
+            val export = UrlConnectionMemberHttpTransport(environment, 1_000, 1_048_576) { url ->
+                FakeHttpConnection(url, if (url.path == "/member/host-move/export") 201 else 200, archive)
+            }
+            assertEquals(archive.size, export.send(MemberHttpRequest("/member/host-move/export", body = body)).body.size)
+            assertThrows(IllegalArgumentException::class.java) {
+                runBlocking { export.send(MemberHttpRequest("/member/host-move/export")) }
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                runBlocking { export.send(MemberHttpRequest("/other", body = body)) }
+            }
+            val failedExport = UrlConnectionMemberHttpTransport(environment, 1_000, 1_048_576) { url ->
+                FakeHttpConnection(url, 503, archive)
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                runBlocking { failedExport.send(MemberHttpRequest("/member/host-move/export", body = body)) }
+            }
+        } finally { CookieHandler.setDefault(old) }
+    }
 }

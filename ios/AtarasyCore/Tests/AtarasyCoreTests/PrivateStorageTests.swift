@@ -145,9 +145,26 @@ final class PrivateStorageTests: XCTestCase {
         XCTAssertThrowsError(try MemberPrivateNodeCrypto(key: move.key).open(original, environment: targetEnvironment, household: session.household))
         let targetHost = MemoryPrivateNodeService(); await targetHost.importRecords(move.target)
         let targetKeys = MemoryOperationKeys(), target = MemberPrivateNode(environment: targetEnvironment, service: targetHost, vault: targetKeys)
-        let targetState = try await target.open(session: session); XCTAssertEqual(targetState, .recoveryRequired); try await target.installRecoveredKey(move.key, session: session)
+        try await target.installImportedKey(move, session: session)
         let targetClear = try await target.read(id: id), sourceClear = try await source.read(id: id); XCTAssertEqual(targetClear, clear); XCTAssertEqual(sourceClear, clear)
         XCTAssertEqual(move.clearDigests[id], SHA256.hash(data: clear).map { String(format: "%02x", $0) }.joined())
+    }
+    func testIncompleteHostImportDoesNotInstallThePrivateNodeKey() async throws {
+        let sourceEnvironment = try MemberEnvironment(name: "source", origin: URL(string: "https://source.example")!)
+        let targetEnvironment = try MemberEnvironment(name: "target", origin: URL(string: "https://target.example")!)
+        let session = MemberSessionInfo(id: "move-session", household: "key:move-household", presenters: [], expiresAt: 1_900_000_000_000)
+        let source = MemberPrivateNode(environment: sourceEnvironment, service: MemoryPrivateNodeService(), vault: MemoryOperationKeys())
+        _ = try await source.open(session: session)
+        _ = try await source.write(expectedRevision: 0, clear: Data("a private record".utf8))
+        let move = try await source.prepareMove(to: targetEnvironment, session: session)
+
+        let targetHost = MemoryPrivateNodeService(), targetKeys = MemoryOperationKeys()
+        let target = MemberPrivateNode(environment: targetEnvironment, service: targetHost, vault: targetKeys)
+        await targetHost.importRecords(Array(move.target.dropLast()))
+        await XCTAssertThrowsErrorAsync { try await target.installImportedKey(move, session: session) }
+        XCTAssertEqual(targetKeys.count, 0)
+        let state = await target.state
+        XCTAssertEqual(state, .locked)
     }
     func testActualValenceAESRecordDecryptsWithTheNativeProfile() throws {
         let url = try XCTUnwrap(Bundle.module.url(forResource: "member-private-node-runtime", withExtension: "json", subdirectory: "Fixtures")), data = try Data(contentsOf: url)
@@ -191,7 +208,7 @@ final class PrivateStorageTests: XCTestCase {
         let scope = SHA256.hash(data: MemberRecoveryCodec.canonical(["atarasy.private-node-scope.1", environment.name, environment.origin.absoluteString, session.household])).map { String(format: "%02x", $0) }.joined(), requester = try XCTUnwrap(materials.requesterKey(scope: scope, create: true)), id = "88888888-8888-4888-8888-888888888888", recovererID = "key:recovery-helper"
         let context = MemberRecoveryPacketContext(purpose: "requester-release", owner: session.household, recoverer: recovererID, reference: id, epoch: 1), release = try MemberRecoveryPackets.seal(recoverer.bytes, recipientPublicKey: requester.publicKey, context: context)
         let request = MemberRecoveryRequest(profile: "atarasy.member-recovery-request.1", id: id, owner: session.household, recoverer: recovererID, epoch: 1, requesterPublicKey: requester.publicKey, state: "completed", createdAt: 1_800_000_000_000, updatedAt: 1_800_000_000_001, recovererPacket: nil, release: release, hostShare: MemberRecoveryCodec.b64(hostShare.bytes), keyDigest: try MemberRecoveryShares.digest(key))
-        let service = CompletedRecoveryService(request: request), flow = MemberRecoveryFlow(environment: environment, service: service, privateNode: replacement, passkeys: NoRecoveryPasskeys(), vault: materials, noticeChannel: nil)
+        let service = CompletedRecoveryService(request: request), flow = MemberRecoveryFlow(environment: environment, service: service, privateNode: replacement, passkeys: NoRecoveryPasskeys(), vault: materials)
         flow.setSession(session); await flow.finish(request)
         let state = await replacement.state; XCTAssertEqual(state, .ready); XCTAssertEqual(replacementKeys.count, 1); XCTAssertNil(try materials.requesterKey(scope: scope, create: false)); XCTAssertTrue(flow.notice.contains("Recovery is complete"))
     }
@@ -200,6 +217,11 @@ final class PrivateStorageTests: XCTestCase {
         let store = try ProtectedFileMemberOperationStore(directory: dir, environment: env, vault: keys)
         let mine = handle(environment: env, household: "key:mine", id: "22222222-2222-4222-8222-222222222222")
         let theirs = handle(environment: env, household: "key:theirs", id: "33333333-3333-4333-8333-333333333333")
+        let pastStore = try FileMemberOperationStore(directory: dir)
+        let otherHost = try MemberEnvironment(name: "test", origin: XCTUnwrap(URL(string: "https://other.example")))
+        let pastMine = handle(environment: env, household: "key:mine", id: "44444444-4444-4444-8444-444444444444")
+        let pastOtherHost = handle(environment: otherHost, household: "key:mine", id: "55555555-5555-4555-8555-555555555555")
+        try pastStore.save(pastMine); try pastStore.save(pastOtherHost)
         try store.save(mine); try store.save(theirs)
         XCTAssertEqual(keys.count, 2)
 
@@ -207,6 +229,8 @@ final class PrivateStorageTests: XCTestCase {
 
         XCTAssertNil(try store.load(id: mine.id))
         XCTAssertEqual(try store.load(id: theirs.id)?.household, "key:theirs")
+        XCTAssertNil(try pastStore.load(id: pastMine.id))
+        XCTAssertEqual(try pastStore.load(id: pastOtherHost.id)?.origin, otherHost.origin)
         // The key that decrypted the deleted journal is gone with it.
         XCTAssertEqual(keys.count, 1)
         // Removing again changes nothing, and the other household is untouched.

@@ -55,6 +55,9 @@ type Member = {
   credential_id: string;
 };
 
+const pendingResults = new Map<string, () => void>();
+const pendingResultKey = (member: Member, offerId: string) => JSON.stringify([member.household, offerId]);
+
 type Approval = {
   offer: string;
   presenter: string;
@@ -226,28 +229,23 @@ function load(): Member | null {
  * caller already checks the status.
  */
 async function api<T>(method: string, path: string, body?: unknown): Promise<{ status: number; body: T }> {
-  let response: Response;
+  let unreadableStatus = 0;
   try {
-    response = await fetch(`/api${path}`, {
+    const response = await fetch(`/api${path}`, {
       method,
       headers: body === undefined ? {} : { "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
+    if (method === "GET") unreadableStatus = response.status;
+    if (response.status === 204 || response.status === 205) return { status: response.status, body: {} as T };
+    const value: unknown = JSON.parse(await response.text());
+    if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+      return { status: response.status, body: value as T };
+    }
   } catch {
-    return { status: 0, body: {} as T };
+    // Headers alone cannot confirm a write when its response body fails.
   }
-  // **The body is read inside the guard too.** A connection that drops after
-  // the headers and before the body ends rejects `text()`, and that rejection
-  // used to escape this function past both catches, with no caller holding a
-  // handler: "Loading." for ever, which is the state this function's own
-  // comment says it exists to remove. Found by a refutation pass on
-  // 2026-09-12, which is the second time this exact failure has been written.
-  try {
-    const text = await response.text();
-    return { status: response.status, body: (text ? JSON.parse(text) : {}) as T };
-  } catch {
-    return { status: response.status, body: {} as T };
-  }
+  return { status: unreadableStatus, body: {} as T };
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Record<string, string> = {}, ...children: (string | Node)[]) {
@@ -354,8 +352,8 @@ async function setup(notice?: Node) {
       // it first, which is what the credential id used to be relied on for.
       const household = made.household;
       const mandate = made.mandate;
-      const registered = await api<{ error?: string; message?: string }>("POST", "/_identities", { key: household, public_key: made.pem });
-      if (registered.status !== 201) throw new Error(refusal(registered.body, registered.status));
+      const registered = await api<{ ok?: boolean; error?: string; message?: string }>("POST", "/_identities", { key: household, public_key: made.pem });
+      if (registered.status !== 201 || registered.body?.ok !== true) throw new Error(refusal(registered.body ?? {}, registered.status));
       const member: Member = { label, household, mandate, credential_id: credentialId };
       localStorage.setItem(STORAGE, JSON.stringify(member));
       await offers(member);
@@ -410,7 +408,8 @@ async function setup(notice?: Node) {
       // host it left. Registering is safe and idempotent now, because the name
       // proves the key and the same key under the same name is not a conflict.
       // Named by a review pass on 2026-09-16.
-      await api("POST", "/_identities", { key: known.household, public_key: known.pem });
+      const registered = await api<{ ok?: boolean; error?: string; message?: string }>("POST", "/_identities", { key: known.household, public_key: known.pem });
+      if (registered.status !== 201 || registered.body?.ok !== true) throw new Error(refusal(registered.body ?? {}, registered.status));
       const member: Member = {
         label: input.value.trim() || `household-${credentialId.slice(0, 6)}`,
         household: known.household,
@@ -504,7 +503,7 @@ async function offers(member: Member) {
   // Clause 8. Each presenter answers for its own offers to this household and
   // never for another's. The union is made here, on the person's side.
   for (const presenter of presenters) {
-    const list = await api<{ offers?: InboxOffer[]; error?: string; message?: string }>(
+    const list = await api<{ offers?: (InboxOffer & { household: string })[]; error?: string; message?: string }>(
       "GET",
       `/offers?household=${encodeURIComponent(member.household)}&presenter=${encodeURIComponent(presenter)}`
     );
@@ -512,13 +511,16 @@ async function offers(member: Member) {
     // `offers: undefined`, which `?? []` turned into an empty inbox: the
     // member read that nothing was waiting for them. Found by a fourth
     // refutation round on 2026-09-13, which measured it on four screens.
-    if (list.status !== 200 || !Array.isArray(list.body.offers)) {
+    if (list.status !== 200 || !Array.isArray(list.body.offers) || !list.body.offers.every((offer) =>
+      offer?.household === member.household && offer.presenter === presenter && typeof offer.id === "string" &&
+      (offer.binding === "digital" || offer.binding === "physical") && Array.isArray(offer.candidates)
+    )) {
       problems.push(`${presenter}: ${list.status === 200
         ? L("answered in a form this screen could not read, so what is waiting there is not on this list")
         : refusal(list.body, list.status)}`);
       continue;
     }
-    for (const o of list.body.offers ?? []) {
+    for (const o of list.body.offers) {
       // §6.5. A box whose collection found goods used waits for the
       // household's signature, and **it waits in the open**: from the
       // collection until the signature it stands here, reachable, rather than
@@ -546,7 +548,7 @@ async function offers(member: Member) {
   let coolingSeconds: number | null | undefined;
   if (decided.length > 0) {
     const read = await api<Mandate & { error?: string }>("GET", `/_node/mandates/${encodeURIComponent(member.mandate)}`);
-    if (read.status === 200 && typeof read.body.cooling_seconds !== "undefined") coolingSeconds = read.body.cooling_seconds;
+    if (read.status === 200 && matchesMandate(read.body, member)) coolingSeconds = read.body.cooling_seconds;
     else if (read.status === 404) coolingSeconds = null;
     // Any other status (unreachable, unreadable) leaves it `undefined`, and
     // the row falls back to the sentence it always had rather than guessing.
@@ -584,7 +586,7 @@ async function offers(member: Member) {
    */
   const card = (o: InboxOffer) => {
     const open = el("button", { class: "primary" }, L("Open")) as HTMLButtonElement;
-    open.onclick = () => (awaitsStatement(o) ? statement(member, o.id) : approval(member, o.id, o.binding));
+    open.onclick = () => (awaitsStatement(o) ? statement(member, o.id) : approval(member, o.id, o.presenter, o.binding));
     const goods = rowGoods(o);
     const headline = goods.moreCount > 0 ? L("%@ and %lld more", goods.title, goods.moreCount) : goods.title;
     const merchants = rowMerchants(o);
@@ -729,7 +731,7 @@ async function account(member: Member) {
   // §16.1. It forgets the browser's copy and not the household, which lives
   // in the passkey. The setup screen takes that passkey back, and this used
   // to be a one-way door with nothing on the screen saying so.
-  forget.onclick = () => { localStorage.removeItem(STORAGE); setup(); };
+  forget.onclick = () => { localStorage.removeItem(STORAGE); pendingResults.clear(); setup(); };
   const leaveHost = el("button", {}, L("Delete account")) as HTMLButtonElement;
   leaveHost.onclick = () => leave(member);
   shell(member, "account",
@@ -849,7 +851,9 @@ function contactLink(contact: { kind: "email" | "tel" | "url"; value: string }):
  * the facts of the sale and a merchant's stated application period is measured
  * against it. What changes is whether it is framed as the person's deadline.
  */
-async function approval(member: Member, offerId: string, binding?: "digital" | "physical") {
+async function approval(member: Member, offerId: string, presenter: string, binding?: "digital" | "physical") {
+  const pending = pendingResults.get(pendingResultKey(member, offerId));
+  if (pending) return pending();
   const got = await api<Approval & { error?: string; message?: string }>("GET", `/offers/${encodeURIComponent(offerId)}/approval`);
   // **A status is not a body.** `api()` stopped throwing on a body it could
   // not read, and hands back `{}` with the status it got, so a `200` from a
@@ -857,7 +861,8 @@ async function approval(member: Member, offerId: string, binding?: "digital" | "
   // `TypeError` inside an `onclick` with no handler: the button did nothing,
   // silently, which is the defect the rewrite was said to have removed. It had
   // moved up one level. Found by a third refutation round on 2026-09-13.
-  if (got.status !== 200 || !Array.isArray(got.body.candidates)) {
+  if (got.status !== 200 || got.body?.offer !== offerId || got.body.presenter !== presenter ||
+      !Array.isArray(got.body.candidates)) {
     show(el("h1", {}, "Atarasy"), failure(
       got.status === 200
         ? L("This offer came back in a form this screen could not read. Nothing was decided.")
@@ -873,7 +878,7 @@ async function approval(member: Member, offerId: string, binding?: "digital" | "
   // line rather than guessing: a mandate this screen could not read is not
   // one it prints numbers for.
   const mandateRead = await api<Mandate & { error?: string }>("GET", `/_node/mandates/${encodeURIComponent(member.mandate)}`);
-  const limits: Mandate | null = mandateRead.status === 200 && typeof mandateRead.body.version === "number" ? mandateRead.body : null;
+  const limits: Mandate | null = mandateRead.status === 200 && matchesMandate(mandateRead.body, member) ? mandateRead.body : null;
   const choices = new Map<string, "kept" | "returned">();
   // D-6, D-7. This screen is the browsing step: it picks, it does not sign.
   // "Review" (iOS's own label for the same button, `MemberOfferScreen.swift`)
@@ -1011,6 +1016,28 @@ async function approval(member: Member, offerId: string, binding?: "digital" | "
   );
 }
 
+type ReviewedResponse = readonly [path: string, body: unknown];
+
+function orderedJSON(value: unknown): string {
+  return JSON.stringify(value, (_key, item: unknown) => {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) return item;
+    const fields = item as Record<string, unknown>;
+    return Object.fromEntries(Object.keys(fields).sort().map((key) => [key, fields[key]]));
+  });
+}
+
+async function verifyVisibleReview(sign: HTMLButtonElement, status: HTMLElement, reviewed: readonly ReviewedResponse[]): Promise<boolean> {
+  if (!sign.isConnected) return false;
+  const current = await Promise.all(reviewed.map(([path]) => api<unknown>("GET", path)));
+  if (!sign.isConnected) return false;
+  if (current.some((response) => response.status !== 200)) {
+    throw new Error(L("The current terms could not be checked. Try again."));
+  }
+  if (reviewed.every(([, body], index) => orderedJSON(body) === orderedJSON(current[index]!.body))) return true;
+  status.textContent = L("The terms changed while this review was open. Go back and review them again.");
+  return false;
+}
+
 /**
  * D-6, D-7. The review step: what the signature covers, in one sentence; the
  * exact lines and their outcome; the total, carriage stated apart; the
@@ -1029,32 +1056,35 @@ function approvalReview(member: Member, a: Approval, decisions: Decision[], bind
 
   const sign = el("button", { class: "primary" }, L("Sign with passkey")) as HTMLButtonElement;
   const status = el("p", {});
+  const reviewed: ReviewedResponse[] = [[`/offers/${encodeURIComponent(a.offer)}/approval`, a]];
+  if (limits) reviewed.push([`/_node/mandates/${encodeURIComponent(member.mandate)}`, limits]);
   sign.onclick = async () => {
     sign.disabled = true;
     status.textContent = "";
     try {
+      if (!await verifyVisibleReview(sign, status, reviewed)) return;
       // §10.5. What is signed is the set in the canonical shape the engine
       // compares, and the gesture that releases the key is over the same
       // bytes: `signOver` puts their hash in the assertion's challenge even
       // though what goes to the engine is the signature.
-      const decided = await api<{ state?: string; error?: string; message?: string }>("POST", `/offers/${encodeURIComponent(a.offer)}/decisions`, {
-        decisions,
-        signature: await signOver(member, new TextEncoder().encode(canonicalDecisions(a.offer, decisions))),
-      });
-      if (decided.status === 0) {
+      const signature = await signOver(member, new TextEncoder().encode(canonicalDecisions(a.offer, decisions)));
+      // The authenticator prompt can stay open while the upstream terms change.
+      if (!await verifyVisibleReview(sign, status, reviewed)) return;
+      const key = pendingResultKey(member, a.offer);
+      pendingResults.set(key, () => unknownDecisionResult(member, a.offer, a.presenter, decisions));
+      const decided = await api<{ state?: string; error?: string; message?: string }>(
+        "POST", `/offers/${encodeURIComponent(a.offer)}/decisions`, { decisions, signature });
+      if (decided.status === 0 || decided.status === 502 || decided.body?.error === "engine_response_unknown" ||
+          (decided.status === 200 && typeof decided.body?.state !== "string")) {
         // Item 2, IOS-10, COPY-04. The signature may or may not have reached
         // the engine; re-signing here would be a second act over the set the
         // household already tried once. The only safe move is to ask again,
         // through the read this hub already carries.
-        unknownDecisionResult(member, a.offer, decisions);
+        unknownDecisionResult(member, a.offer, a.presenter, decisions);
         return;
       }
+      pendingResults.delete(key);
       if (decided.status !== 200) throw new Error(refusal(decided.body, decided.status));
-      // The count below is this screen's own, so a `200` that carried no state
-      // would have been reported as a decision the engine never recorded.
-      if (typeof decided.body.state !== "string") {
-        throw new Error(L("The answer came back in a form this screen could not read, so it cannot say whether this was recorded. Go back and open it again."));
-      }
       show(el("h1", {}, "Atarasy"), decisionRecordedCard(kept.length, declined.length), back(member));
     } catch (e) {
       status.textContent = (e as Error).message;
@@ -1068,7 +1098,10 @@ function approvalReview(member: Member, a: Approval, decisions: Decision[], bind
       el("span", {}, c.given_by ? L("Free") : yen(c.unit_price * c.quantity)));
 
   const backToPicking = el("button", {}, L("Back")) as HTMLButtonElement;
-  backToPicking.onclick = () => approval(member, a.offer, binding);
+  backToPicking.onclick = () => {
+    sign.remove();
+    void approval(member, a.offer, a.presenter, binding);
+  };
 
   show(
     el("h1", {}, "Atarasy"),
@@ -1116,7 +1149,9 @@ function decisionRecordedCard(kept: number, returned: number): Node {
  * a second one over an unanswered first is what the statement flow's own
  * `unknownResult` was built to avoid on the settle path.
  */
-function unknownDecisionResult(member: Member, offerId: string, decisions: Decision[]) {
+function unknownDecisionResult(member: Member, offerId: string, presenter: string, decisions: Decision[]) {
+  const key = pendingResultKey(member, offerId);
+  pendingResults.set(key, () => unknownDecisionResult(member, offerId, presenter, decisions));
   const card = el("div", { class: "card" },
     el("p", {}, L("Result not known yet")),
     el("p", { class: "muted" }, refusal({}, 0)),
@@ -1128,10 +1163,11 @@ function unknownDecisionResult(member: Member, offerId: string, decisions: Decis
     if (busy) return;
     busy = true;
     check.disabled = true;
-    const got = await api<{ candidates?: { id: string; valence: string }[] }>("GET", `/offers/${encodeURIComponent(offerId)}/approval`);
-    if (got.status === 200 && Array.isArray(got.body.candidates)) {
+    const got = await api<Pick<Approval, "offer" | "presenter" | "candidates">>("GET", `/offers/${encodeURIComponent(offerId)}/approval`);
+    if (got.status === 200 && got.body?.offer === offerId && got.body.presenter === presenter && Array.isArray(got.body.candidates)) {
       const outcome = decisionOutcome(decisions, got.body.candidates);
       if (outcome.resolved) {
+        pendingResults.delete(key);
         show(el("h1", {}, "Atarasy"), decisionRecordedCard(outcome.kept, outcome.returned), back(member));
         return;
       }
@@ -1163,8 +1199,11 @@ function unknownDecisionResult(member: Member, offerId: string, decisions: Decis
  * is not party to (clause 54).
  */
 async function statement(member: Member, offerId: string) {
+  const pending = pendingResults.get(pendingResultKey(member, offerId));
+  if (pending) return pending();
   const got = await api<Statement & { error?: string; message?: string }>("GET", `/offers/${encodeURIComponent(offerId)}/statement`);
-  if (got.status !== 200 || !Array.isArray(got.body.lines)) {
+  if (got.status !== 200 || got.body?.offer !== offerId || got.body.household !== member.household ||
+      !Array.isArray(got.body.lines)) {
     show(el("h1", {}, "Atarasy"), failure(
       got.status === 200
         ? L("What came back with this box came back in a form this screen could not read. Nothing was signed.")
@@ -1315,10 +1354,12 @@ async function statement(member: Member, offerId: string) {
 function statementReview(member: Member, st: Statement, disputed: ReadonlySet<string>) {
   const sign = el("button", { class: "primary" }, L("Sign with passkey")) as HTMLButtonElement;
   const status = el("p", {});
+  const reviewed: ReviewedResponse[] = [[`/offers/${encodeURIComponent(st.offer)}/statement`, st]];
   sign.onclick = async () => {
     sign.disabled = true;
     status.textContent = "";
     try {
+      if (!await verifyVisibleReview(sign, status, reviewed)) return;
       const lines: StatementLine[] = st.lines.map((l) => ({
         candidate: l.candidate,
         valence: l.valence,
@@ -1331,27 +1372,33 @@ function statementReview(member: Member, st: Statement, disputed: ReadonlySet<st
       // signature, so 0 there signs bytes nothing can settle.
       const bytes = new TextEncoder().encode(canonicalStatement(st.offer, st.carriage ?? 0, lines));
       const signature = await signOver(member, new Uint8Array(bytes));
+      if (!await verifyVisibleReview(sign, status, reviewed)) return;
+      const key = pendingResultKey(member, st.offer);
+      pendingResults.set(key, () => unknownResult(member, st.offer, st.disclosures, refusal({}, 0), signature));
       const settled = await api<{ charged?: number; disputed_amount?: number; error?: string; message?: string }>(
         "POST",
         `/offers/${encodeURIComponent(st.offer)}/settle`,
         { signature, disputed: [...disputed] }
       );
-      if (settled.status !== 200) {
+      if (settled.status !== 200 || typeof settled.body?.charged !== "number") {
         // §6.5. **A box that has already settled is one this member may have
         // settled themselves**, a moment ago, with an answer that never
         // arrived. Refusing and stopping there left them charged with no
         // screen anywhere that could say for what: the row is `settled`, so
         // it is on no list, and signing again only repeats the refusal.
         // Measured by a refutation pass on 2026-09-12.
-        if (settled.body.error === "already_settled") {
+        if (settled.body?.error === "already_settled") {
           const stood = await api<Receipt & { error?: string; message?: string }>(
             "GET",
             `/offers/${encodeURIComponent(st.offer)}/settlement`
           );
-          if (stood.status === 200) {
+          if (stood.status === 200 && typeof stood.body?.charged === "number") {
+            pendingResults.delete(key);
             await showReceipt(member, st.offer, stood.body, "refused", st.disclosures);
             return;
           }
+          unknownResult(member, st.offer, st.disclosures, refusal(settled.body, settled.status), signature);
+          return;
         }
         // **Nothing answered, and the signature may still have settled the
         // box.** This is the case the receipt above exists for, and it could
@@ -1359,12 +1406,13 @@ function statementReview(member: Member, st: Statement, disputed: ReadonlySet<st
         // settled box is on no list, and nothing read the settlement. Asking
         // once here is what turns "this may or may not have gone through"
         // into an answer. Found by a third refutation round on 2026-09-13.
-        if (settled.status === 0) {
+        if (settled.status === 0 || settled.status === 502 || settled.body?.error === "engine_response_unknown" || settled.status === 200) {
           const stood = await api<Receipt & { error?: string }>(
             "GET",
             `/offers/${encodeURIComponent(st.offer)}/settlement`
           );
-          if (stood.status === 200) {
+          if (stood.status === 200 && typeof stood.body?.charged === "number") {
+            pendingResults.delete(key);
             // §6.5. The settlement records the signature that made it, so
             // whether it is this member's is read rather than guessed. A
             // second tab or device signs the same statement, so matching lines
@@ -1382,16 +1430,16 @@ function statementReview(member: Member, st: Statement, disputed: ReadonlySet<st
           // whether the box settled, and re-signing here would risk a second
           // attempt over a statement that may already have. The one honest
           // move is to offer to ask again, not a fresh act.
-          unknownResult(member, st.offer, st.disclosures, refusal(settled.body, settled.status));
+          const notice = settled.status === 200
+            ? L("The answer came back in a form this screen could not read, so it cannot say whether this settled. Open the list again before signing a second time.")
+            : refusal(settled.body ?? {}, settled.status);
+          unknownResult(member, st.offer, st.disclosures, notice, signature);
           return;
         }
+        pendingResults.delete(key);
         throw new Error(refusal(settled.body, settled.status));
       }
-      // A `200` whose body carries no charge is not a settlement this screen
-      // can report as one: the engine always names the figure.
-      if (typeof settled.body.charged !== "number") {
-        throw new Error(L("The answer came back in a form this screen could not read, so it cannot say whether this settled. Open the list again before signing a second time."));
-      }
+      pendingResults.delete(key);
       await showReceipt(member, st.offer, settled.body, "signed", st.disclosures);
     } catch (e) {
       status.textContent = (e as Error).message;
@@ -1407,7 +1455,10 @@ function statementReview(member: Member, st: Statement, disputed: ReadonlySet<st
       el("span", {}, l.valence === "lost" ? L("Not charged") : l.given_by ? L("Free") : disputed.has(l.candidate) ? L("Not charged") : yen(l.amount)));
 
   const backToDisputing = el("button", {}, L("Back")) as HTMLButtonElement;
-  backToDisputing.onclick = () => statement(member, st.offer);
+  backToDisputing.onclick = () => {
+    sign.remove();
+    void statement(member, st.offer);
+  };
 
   show(
     el("h1", {}, "Atarasy"),
@@ -1500,7 +1551,9 @@ function receipt(r: Receipt, path: ReceiptPath): Node {
  * only safe move is to ask the engine again, which is what the one button
  * does.
  */
-function unknownResult(member: Member, offerId: string, disclosures: Statement["disclosures"], notice: string) {
+function unknownResult(member: Member, offerId: string, disclosures: Statement["disclosures"], notice: string, signature: string) {
+  const key = pendingResultKey(member, offerId);
+  pendingResults.set(key, () => unknownResult(member, offerId, disclosures, notice, signature));
   const busy = { current: false };
   const card = el("div", { class: "card" },
     el("p", {}, L("Result not known yet")),
@@ -1513,8 +1566,12 @@ function unknownResult(member: Member, offerId: string, disclosures: Statement["
     busy.current = true;
     check.disabled = true;
     const stood = await api<Receipt & { error?: string }>("GET", `/offers/${encodeURIComponent(offerId)}/settlement`);
-    if (stood.status === 200) {
-      await showReceipt(member, offerId, stood.body, "unanswered-unknown", disclosures);
+    if (stood.status === 200 && typeof stood.body?.charged === "number") {
+      pendingResults.delete(key);
+      const recorded = stood.body.confirmation;
+      const path = recorded === signature ? "unanswered-mine"
+        : typeof recorded === "string" || recorded === null ? "unanswered-other" : "unanswered-unknown";
+      await showReceipt(member, offerId, stood.body, path, disclosures);
       return;
     }
     busy.current = false;
@@ -1635,6 +1692,13 @@ const COOLING = [null, 3600, 86400] as const;
 /** §16.3. What may settle for this household in one day, across every presenter. */
 const DAILY = [null, 3000, 10000, 30000] as const;
 
+function matchesMandate(value: Partial<Mandate>, member: Member): boolean {
+  return value.id === member.mandate && value.household === member.household &&
+    typeof value.version === "number" && Number.isSafeInteger(value.version) &&
+    value.version > 0 && value.version < Number.MAX_SAFE_INTEGER &&
+    Array.isArray(value.co_signers) && value.co_signers.every((signer) => typeof signer === "string");
+}
+
 async function protections(member: Member) {
   const read = await api<Mandate & { error?: string; message?: string }>("GET", `/_node/mandates/${encodeURIComponent(member.mandate)}`);
   // **A record that could not be read is not a record that is absent**, and
@@ -1642,7 +1706,7 @@ async function protections(member: Member) {
   // unreachable was shown a blank protections screen and would have set a
   // ceiling over a record it could not see, on version 1 of a mandate already
   // at version 4.
-  const readable = read.status === 200 && typeof read.body.version === "number";
+  const readable = read.status === 200 && matchesMandate(read.body, member);
   if (read.status !== 404 && !readable) {
     shell(member, "limits", failure(
       read.status === 200
@@ -1930,6 +1994,7 @@ function renderLeave(member: Member, blockers: LeaveBlocker[], notice?: string) 
       // is cleared the same way "Forget this device" clears it; the passkey
       // itself is the authenticator's to discard, which this screen cannot do.
       localStorage.removeItem(STORAGE);
+      pendingResults.clear();
       await setup(el("div", { class: "card" },
         el("p", {}, L("Account deleted")),
         el("p", { class: "muted" }, L("Records removed: %lld.", count))));

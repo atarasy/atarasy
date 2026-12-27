@@ -147,6 +147,11 @@ public protocol MemberRecoveryMaterialVault: Sendable {
     func saveDeviceShare(_ share: MemberRecoveryShare, scope: String, epoch: Int64) throws
     func deviceShare(scope: String, epoch: Int64) throws -> MemberRecoveryShare?
     func removeRequesterKey(scope: String) throws
+    func removeAccountMaterial(scope: String) throws
+}
+
+public extension MemberRecoveryMaterialVault {
+    func removeAccountMaterial(scope: String) throws { throw MemberFailure.storage }
 }
 
 public final class KeychainMemberRecoveryMaterialVault: MemberRecoveryMaterialVault, Sendable {
@@ -187,5 +192,27 @@ public final class KeychainMemberRecoveryMaterialVault: MemberRecoveryMaterialVa
     public func removeRequesterKey(scope: String) throws {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: try account("requester", scope: scope), kSecAttrSynchronizable as String: false]
         let status = SecItemDelete(query as CFDictionary); guard status == errSecSuccess || status == errSecItemNotFound else { throw MemberFailure.storage }
+    }
+    public func removeAccountMaterial(scope: String) throws {
+        let exact = try [account("agreement", scope: scope), account("requester", scope: scope)]
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrSynchronizable as String: false]
+        var search = query
+        search[kSecReturnAttributes as String] = true
+        search[kSecMatchLimit as String] = kSecMatchLimitAll
+        var result: CFTypeRef?
+        let found = SecItemCopyMatching(search as CFDictionary, &result)
+        if found == errSecItemNotFound { return }
+        guard found == errSecSuccess, let entries = result as? [[String: Any]] else { throw MemberFailure.storage }
+        let devicePrefix = "device." + scope + "."
+        var failed = false
+        for entry in entries {
+            guard let name = entry[kSecAttrAccount as String] as? String else { failed = true; continue }
+            guard exact.contains(name) || name.hasPrefix(devicePrefix) else { continue }
+            var match = query
+            match[kSecAttrAccount as String] = name
+            let status = SecItemDelete(match as CFDictionary)
+            if status != errSecSuccess && status != errSecItemNotFound { failed = true }
+        }
+        if failed { throw MemberFailure.storage }
     }
 }

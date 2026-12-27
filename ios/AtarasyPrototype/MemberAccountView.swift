@@ -141,15 +141,17 @@ private struct ConfiguredMemberAccount: View {
                 let withdrawals = MemberWithdrawalFlow(environment: environment, service: service, passkeys: passkeys, store: store)
                 let privateNode = MemberPrivateNode(environment: environment, service: service, vault: keys)
                 let recoveryVault = try KeychainMemberRecoveryMaterialVault(namespace: "dev.atarasy.native", installation: installation)
-                let noticeChannel = Bundle.main.object(forInfoDictionaryKey: "AtarasyRecoveryNoticeChannel") as? String
-                let recovery = MemberRecoveryFlow(environment: environment, service: service, privateNode: privateNode, passkeys: passkeys, vault: recoveryVault, noticeChannel: noticeChannel)
+                let recovery = MemberRecoveryFlow(environment: environment, service: service, privateNode: privateNode, passkeys: passkeys, vault: recoveryVault)
                 var hostMove: MemberHostMoveFlow?
                 if let targetEnvironment = configuredMoveTargetEnvironment(), targetEnvironment != environment {
                     let targetTransport = try URLSessionMemberTransport(timeout: 30, maximumResponseBytes: 8_000_000), targetService = MemberClient(environment: targetEnvironment, transport: targetTransport, vault: vault)
                     let targetPasskeys = NativePasskeyAuthoriser(environment: targetEnvironment, anchor: { [weak reference] in reference?.window }), targetNode = MemberPrivateNode(environment: targetEnvironment, service: targetService, vault: keys)
                     hostMove = MemberHostMoveFlow(sourceEnvironment: environment, targetEnvironment: targetEnvironment, source: service, target: targetService, sourceNode: privateNode, targetNode: targetNode, sourcePasskeys: passkeys, targetPasskeys: targetPasskeys)
                 }
-                holder.account = MemberAccount(service: service, passkeys: passkeys, statements: statements, decisions: decisions, withdrawals: withdrawals, permissions: MemberPermissions(service: service), permissionRequests: MemberPermissionRequests(service: service), privateNode: privateNode, recovery: recovery, hostMove: hostMove, operations: store)
+                let deletionJournal = try MemberLocalDeletionJournal(directory: support.appendingPathComponent("MemberLocalDeletion", isDirectory: true), environment: environment)
+                let account = MemberAccount(service: service, passkeys: passkeys, statements: statements, decisions: decisions, withdrawals: withdrawals, permissions: MemberPermissions(service: service), permissionRequests: MemberPermissionRequests(service: service), privateNode: privateNode, recovery: recovery, hostMove: hostMove, operations: store, deletionJournal: deletionJournal)
+                holder.account = account
+                await account.retryLocalAccountDeletion()
             } catch { dismiss() }
         }
         .task(id: refreshRegistrationID) {
@@ -217,7 +219,7 @@ struct MemberLeaveSheet: View {
                 } message: {
                     Text("This cannot be undone. You will be asked to confirm with your passkey.")
                 }
-            case .done:
+            case .done, .localCleanupPending:
                 Section("Account deleted") {
                     Text(account.leaveNotice).accessibilityIdentifier("leaveDoneNotice")
                     Button("Done") { dismiss() }.accessibilityIdentifier("leaveDone")
@@ -308,7 +310,6 @@ struct MemberHostMoveView: View {
 struct MemberRecoveryView: View {
     @ObservedObject var model: MemberRecoveryFlow
     let recoveryRequired: Bool
-    @State private var recoverer = ""
     var body: some View {
         Form {
             Section("Recovery role") {
@@ -324,11 +325,7 @@ struct MemberRecoveryView: View {
                     Text("Recoverer: \(configuration.recoverer ?? "Unavailable")").font(.footnote).textSelection(.enabled)
                     Text("Policy version \(configuration.epoch ?? 0)").font(.footnote)
                 } else { Text("Recovery has not been configured.") }
-                TextField("Recoverer household reference", text: $recoverer).textInputAutocapitalization(.never).autocorrectionDisabled()
-                Button("Review and configure recovery") { let value = recoverer; Task { await model.configure(recoverer: value) } }
-                    .disabled(model.busy || recoverer.isEmpty || !model.canConfigure)
-                    .accessibilityIdentifier("recoveryConfigure")
-                if !model.canConfigure { Text("This build has no independently delivered recovery notice channel, so recovery configuration remains closed.").font(.footnote) }
+                Text("Setting up and approving recovery are temporarily unavailable.").font(.footnote)
             }
             if recoveryRequired {
                 Section("Restore this device") {
@@ -343,9 +340,6 @@ struct MemberRecoveryView: View {
                         Text(request.state.capitalized).font(.headline)
                         Text(request.owner == model.currentHousehold ? "Your recovery" : "Recovery requested by a person who named you").font(.subheadline)
                         Text("Policy version \(request.epoch)").font(.footnote)
-                        if request.recoverer == model.currentHousehold, request.state == "pending" {
-                            Button("Review and approve recovery") { Task { await model.approve(request) } }.buttonStyle(.borderless).accessibilityIdentifier("recoveryApprove")
-                        }
                         if request.owner == model.currentHousehold, request.state == "completed" {
                             Button("Install recovered key") { Task { await model.finish(request) } }.buttonStyle(.borderless).accessibilityIdentifier("recoveryFinish")
                         }

@@ -101,6 +101,10 @@ class MemberSessionClient(
         if (current.info != expected) throw MemberFailure.ScopeMismatch
         remove(expected.household); generation++; active = null
     }
+    suspend fun removeDeletedSession(household: String) = mutex.withLock {
+        if (active == null || active?.info?.household == household) { generation++; active = null }
+        remove(household)
+    }
 
     suspend fun activeInfo(): MemberSessionInfo = mutex.withLock {
         val current = active ?: throw MemberFailure.Expired
@@ -203,9 +207,10 @@ class MemberSessionClient(
         return readWithSession(path, query).first
     }
 
-    suspend fun readWithSession(path: String, query: List<Pair<String, String>> = emptyList(), body: ByteArray? = null): Pair<MemberHttpResponse, MemberSessionInfo> {
+    suspend fun readWithSession(path: String, query: List<Pair<String, String>> = emptyList(), body: ByteArray? = null, terminalHousehold: String? = null): Pair<MemberHttpResponse, MemberSessionInfo> {
         val snapshot = mutex.withLock { active to generation }
         val session = snapshot.first ?: throw MemberFailure.Expired
+        if (terminalHousehold != null && session.info.household != terminalHousehold) throw MemberFailure.ScopeMismatch
         if (!valid(session.info)) {
             mutex.withLock {
                 if (generation != snapshot.second || active != session) throw MemberFailure.Superseded
@@ -214,6 +219,7 @@ class MemberSessionClient(
             throw MemberFailure.Expired
         }
         val reply = send(MemberHttpRequest(path, query = query, body = body, token = session.token))
+        if (terminalHousehold != null && reply.status == 200) return reply to session.info
         mutex.withLock { if (generation != snapshot.second || active != session) throw MemberFailure.Superseded }
         if (reply.status == 401) {
             mutex.withLock {
@@ -229,6 +235,10 @@ class MemberSessionClient(
         val reply = try { transport.send(request) } catch (failure: MemberFailure) { throw failure } catch (_: Exception) { throw MemberFailure.Unavailable }
         if (reply.requestedUrl != reply.responseUrl) throw MemberFailure.ScopeMismatch
         if (reply.cacheControl?.split(',')?.map { it.trim().lowercase() }?.contains("no-store") != true) throw MemberFailure.Malformed
+        val leaveConflicts = reply.status == 409 && request.path.startsWith("/member/account/leave/")
+        if ((reply.status in 200..299 || leaveConflicts) && reply.body.isNotEmpty() && jsonResponse(reply)) {
+            MemberAuthenticationWire.checkJsonStructure(reply.body.toString(StandardCharsets.UTF_8))
+        }
         return reply
     }
     private fun decodeSessionReply(reply: MemberHttpResponse): MemberSessionInfo {

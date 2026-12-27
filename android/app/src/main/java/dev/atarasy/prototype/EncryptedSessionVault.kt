@@ -9,7 +9,6 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.KeyStore
 import java.security.MessageDigest
-import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -20,12 +19,15 @@ interface EnvelopeCipher {
     fun open(envelope: ByteArray, authenticatedData: ByteArray): ByteArray
 }
 
-class AesGcmEnvelopeCipher(private val key: () -> SecretKey, private val random: SecureRandom = SecureRandom()) : EnvelopeCipher {
+class AesGcmEnvelopeCipher(private val key: () -> SecretKey) : EnvelopeCipher {
     override fun seal(clear: ByteArray, authenticatedData: ByteArray): ByteArray {
         require(clear.size <= 1_048_576 && authenticatedData.size <= 4_096)
-        val nonce = ByteArray(12).also(random::nextBytes)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key(), GCMParameterSpec(128, nonce)); cipher.updateAAD(authenticatedData)
+        // Android Keystore requires the provider to generate the IV for this key.
+        cipher.init(Cipher.ENCRYPT_MODE, key())
+        val nonce = cipher.iv
+        require(nonce.size == 12)
+        cipher.updateAAD(authenticatedData)
         val encrypted = cipher.doFinal(clear)
         return ByteBuffer.allocate(8 + nonce.size + encrypted.size).putInt(1).putInt(nonce.size).put(nonce).put(encrypted).array()
     }
@@ -87,7 +89,11 @@ class EncryptedFileSessionVault(private val directory: File, private val cipher:
 
     override fun remove(environment: MemberEnvironment, household: String) {
         val target = file(environment, household)
-        if (target.exists() && !target.delete()) throw MemberFailure.Storage
+        val temporary = Regex("\\.${Regex.escape(target.name)}\\.-?[0-9]+\\.tmp")
+        val files = directory.listFiles { it.name == target.name || temporary.matches(it.name) } ?: throw MemberFailure.Storage
+        var failed = false
+        for (file in files) if (!file.delete() && file.exists()) failed = true
+        if (failed) throw MemberFailure.Storage
     }
 
     private fun file(environment: MemberEnvironment, household: String): File {

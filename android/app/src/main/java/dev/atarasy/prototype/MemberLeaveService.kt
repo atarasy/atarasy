@@ -48,6 +48,7 @@ fun MemberExport.fileContents(): ByteArray = buildString {
  * a caller does not need a second read to show why the request was refused. A 409 from submit
  * means the review was already spent and nothing was deleted. */
 class MemberLeaveBlockedException(val blockers: List<MemberLeaveBlocker>) : Exception("Account deletion is blocked")
+internal class MemberLeaveLocalSessionException(val receipt: MemberLeft) : Exception("Device session cleanup is pending")
 
 object MemberLeaveWire {
     private val json = Json { ignoreUnknownKeys = false; isLenient = false }
@@ -164,11 +165,12 @@ class MemberLeaveService(
     suspend fun submit(prepared: PreparedMemberLeave, assertionJson: String): MemberLeft {
         val assertion = MemberLeaveWire.assertion(assertionJson, prepared, acceptedOrigins)
         val body = buildJsonObject { put("preparation", JsonPrimitive(prepared.id)); put("assertion", assertion) }.toString().toByteArray()
-        val (reply, session) = sessions.readWithSession("/member/account/leave/submit", body = body)
+        val (reply, session) = sessions.readWithSession("/member/account/leave/submit", body = body, terminalHousehold = prepared.household)
         if (reply.status == 409) throw MemberLeaveBlockedException(blocked(reply))
         json200(reply)
         val value = MemberLeaveWire.left(reply.body, prepared, session.household)
-        sessions.removeRetiredLocalSession(session)
+        try { sessions.removeDeletedSession(session.household) }
+        catch (_: MemberFailure.Storage) { throw MemberLeaveLocalSessionException(value) }
         return value
     }
 

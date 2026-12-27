@@ -1,13 +1,17 @@
 package dev.atarasy.prototype
 
+import java.nio.file.Files
 import java.util.Base64
+import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 private class InertPrivateNodeVault : MemberPrivateNodeKeyVault {
@@ -64,22 +68,25 @@ class MemberLeaveFlowTest {
     }.toString()
 
     /** §14.3: the device's journal, so a test can see it cleared. */
-    private class RecordingOperations : MemberOperationStore {
+    private class RecordingOperations(private val unavailable: Boolean = false) : MemberOperationStore {
         val cleared = mutableListOf<String>()
         override fun save(handle: MemberOperationHandle) {}
         override fun load(id: String): MemberOperationHandle? = null
         override fun handles(): List<MemberOperationHandle> = emptyList()
         override fun claim(handle: MemberOperationHandle, signature: String) {}
-        override fun removeAll(household: String) { cleared.add(household) }
+        override fun removeAll(household: String) {
+            if (unavailable) throw MemberFailure.Storage
+            cleared.add(household)
+        }
     }
 
-    private fun flow(replies: List<MemberHttpResponse>, passkeys: PasskeyAuthorizer, operations: MemberOperationStore? = null): Pair<MemberLeaveFlow, MemberSessionClient> {
+    private fun flow(replies: List<MemberHttpResponse>, passkeys: PasskeyAuthorizer, operations: MemberOperationStore? = null, journal: MemberLocalDeletionJournal? = null): Pair<MemberLeaveFlow, MemberSessionClient> {
         val transport = DecisionTransport(ArrayDeque(listOf(response("/auth/session", sessionJson())) + replies))
         val sessions = MemberSessionClient(environment, transport, DecisionVault(StoredMemberSession(token, info))) { 1_800_000_000_000 }
         runBlocking { sessions.restore(household) }
         val service = MemberLeaveService(environment, sessions, now = { 1_800_000_000_000 })
         val privateNode = MemberPrivateNode(environment, MemberPrivateNodeRemote(sessions), InertPrivateNodeVault())
-        val flow = MemberLeaveFlow(service, sessions, privateNode, passkeys, operations)
+        val flow = MemberLeaveFlow(service, sessions, privateNode, passkeys, operations, deletionJournal = journal)
         flow.setSession(info)
         return flow to sessions
     }
@@ -101,6 +108,63 @@ class MemberLeaveFlowTest {
         assertEquals(MemberLeavePhase.READY, flow.refreshStatus().phase)
         assertEquals(MemberLeavePhase.DONE, flow.deleteAccount().phase)
         assertEquals(listOf(household), operations.cleared)
+    }
+
+    @Test fun `confirmed deletion retries device cleanup from disk after restart`() = runBlocking {
+        val directory = Files.createTempDirectory("atarasy-local-deletion-").toFile()
+        try {
+            val cipher = AesGcmEnvelopeCipher { SecretKeySpec(ByteArray(32) { 9 }, "AES") }
+            val journal = MemberLocalDeletionJournal(directory, environment, cipher)
+            val (leaving, _) = flow(listOf(response("/member/account/leave", statusReply(blocked = false)),
+                response("/member/account/leave/prepare", prepareReply()), response("/member/account/leave/submit", leftReply())),
+                ScriptedPasskeyAuthorizer(PasskeyResult.Completed(assertionJson())), RecordingOperations(unavailable = true), journal)
+            assertEquals(MemberLeavePhase.READY, leaving.refreshStatus().phase)
+            assertEquals(MemberLeavePhase.LOCAL_CLEANUP_PENDING, leaving.deleteAccount().phase)
+            assertEquals(household, journal.load())
+
+            val operations = RecordingOperations()
+            val (restarted, _) = flow(emptyList(), ScriptedPasskeyAuthorizer(PasskeyResult.Cancelled), operations, journal)
+            assertEquals(MemberLeavePhase.LOCAL_CLEANUP_PENDING, restarted.state.phase)
+            assertEquals(MemberLeavePhase.DONE, restarted.retryLocalAccountDeletion().phase)
+            assertEquals(listOf(household), operations.cleared)
+            assertNull(journal.load())
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test fun `scoped device erasure preserves another household and another host`() {
+        val directory = Files.createTempDirectory("atarasy-deletion-scopes-").toFile()
+        try {
+            val cipher = AesGcmEnvelopeCipher { SecretKeySpec(ByteArray(32) { 9 }, "AES") }
+            val keys = EncryptedFilePrivateNodeKeyVault(directory.resolve("keys"), cipher)
+            val recovery = EncryptedFileRecoveryMaterialVault(directory.resolve("recovery"), cipher)
+            val otherOrigin = MemberEnvironment.create("test", "https://other.example")
+            val scope = MemberPrivateNodeCodec.scope(environment, household)
+            val siblingScopes = listOf(MemberPrivateNodeCodec.scope(environment, "different-household"), MemberPrivateNodeCodec.scope(otherOrigin, household))
+            val share = MemberRecoveryShare(MemberRecoveryParticipant.DEVICE, ByteArray(64) { 3 })
+            for (ref in listOf(scope) + siblingScopes) {
+                keys.create(ref)
+                recovery.agreementKey(ref, create = true)
+                recovery.requesterKey(ref, create = true)
+                recovery.saveDeviceShare(ref, 1, share)
+                recovery.saveDeviceShare(ref, 2, share)
+            }
+            repeat(2) {
+                keys.forget(scope)
+                recovery.removeAccountMaterial(scope)
+            }
+            assertNull(keys.load(scope))
+            assertNull(recovery.agreementKey(scope, create = false))
+            assertNull(recovery.requesterKey(scope, create = false))
+            assertNull(recovery.deviceShare(scope, 1))
+            assertNull(recovery.deviceShare(scope, 2))
+            for (ref in siblingScopes) {
+                assertNotNull(keys.load(ref))
+                assertNotNull(recovery.agreementKey(ref, create = false))
+                assertNotNull(recovery.requesterKey(ref, create = false))
+                assertNotNull(recovery.deviceShare(ref, 1))
+                assertNotNull(recovery.deviceShare(ref, 2))
+            }
+        } finally { directory.deleteRecursively() }
     }
 
     @Test fun `deleteAccount keeps the local session when submit reports a blocker`() = runBlocking {

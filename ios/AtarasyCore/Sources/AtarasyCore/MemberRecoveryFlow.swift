@@ -27,23 +27,24 @@ extension MemberClient: MemberRecoveryService {}
     @Published public private(set) var notice = ""
     @Published public private(set) var busy = false
     @Published public private(set) var currentHousehold: String?
-    public var canConfigure: Bool { noticeChannel != nil }
     private let environment: MemberEnvironment
     private let service: any MemberRecoveryService
     private let privateNode: MemberPrivateNode
     private let passkeys: any MemberPasskeyAuthorising
     private let vault: any MemberRecoveryMaterialVault
-    private let noticeChannel: String?
     private var session: MemberSessionInfo?
     private var generation: UInt64 = 0
-    public init(environment: MemberEnvironment, service: any MemberRecoveryService, privateNode: MemberPrivateNode, passkeys: any MemberPasskeyAuthorising, vault: any MemberRecoveryMaterialVault, noticeChannel: String?) {
-        self.environment = environment; self.service = service; self.privateNode = privateNode; self.passkeys = passkeys; self.vault = vault; self.noticeChannel = noticeChannel
+    public init(environment: MemberEnvironment, service: any MemberRecoveryService, privateNode: MemberPrivateNode, passkeys: any MemberPasskeyAuthorising, vault: any MemberRecoveryMaterialVault) {
+        self.environment = environment; self.service = service; self.privateNode = privateNode; self.passkeys = passkeys; self.vault = vault
     }
     public func setSession(_ session: MemberSessionInfo?) {
         generation &+= 1; self.session = session; currentHousehold = session?.household; keyStatus = nil; configuration = nil; requests = []; log = nil; notice = ""
     }
     private func scope(_ household: String) -> String {
         SHA256.hash(data: MemberRecoveryCodec.canonical(["atarasy.private-node-scope.1", environment.name, environment.origin.absoluteString, household])).map { String(format: "%02x", $0) }.joined()
+    }
+    func removeAccountMaterial(household: String) throws {
+        try vault.removeAccountMaterial(scope: scope(household))
     }
     private func run(_ work: () async throws -> Void) async {
         guard !busy else { return }; busy = true; defer { busy = false }
@@ -66,39 +67,12 @@ extension MemberClient: MemberRecoveryService {}
             keyStatus = try await service.registerRecoveryKey(prepared, assertion: assertion); notice = L("This device can now help someone recover, and nothing else.")
         }
     }
-    public func configure(recoverer: String) async {
-        guard let session, let noticeChannel, !recoverer.isEmpty, recoverer != session.household else { notice = L("Recovery needs a separate notice channel and a different person to help."); return }
-        await run {
-            let started = generation, current = try await service.recoveryConfiguration(), participant = try await service.recoveryParticipant(recoverer), key = try await privateNode.recoveryKey(session: session), shares = try MemberRecoveryShares.split(key: key), digest = try MemberRecoveryShares.digest(key), epoch = (current.epoch ?? 0) + 1
-            guard let device = shares.first(where: { $0.participant == .device }), let recovererShare = shares.first(where: { $0.participant == .recoverer }), let host = shares.first(where: { $0.participant == .host }) else { throw MemberFailure.storage }
-            let context = MemberRecoveryPacketContext(purpose: "recoverer-share", owner: session.household, recoverer: recoverer, reference: "configuration", epoch: epoch)
-            let packet = try MemberRecoveryPackets.seal(recovererShare.bytes, recipientPublicKey: participant.publicKey, context: context)
-            let draft = MemberRecoveryConfigurationDraft(epoch: epoch, recoverer: recoverer, keyDigest: digest, hostShare: MemberRecoveryCodec.b64(host.bytes), recovererPacket: packet, noticeChannel: noticeChannel)
-            let prepared = try await service.prepareRecoveryConfiguration(draft, recovererKeyDigest: participant.keyDigest), assertion = try await passkeys.authorise(prepared.ceremony, kind: .recovery)
-            guard started == generation, self.session?.id == session.id else { return }
-            configuration = try await service.submitRecoveryConfiguration(prepared, assertion: assertion)
-            try vault.saveDeviceShare(device, scope: scope(session.household), epoch: epoch); notice = L("Recovery is set up with this device, your helper and the host.")
-        }
-    }
     public func beginLostDeviceRecovery() async {
         guard let session else { return }
         await run {
             let started = generation, pair = try vault.requesterKey(scope: scope(session.household), create: true); guard let pair else { throw MemberFailure.storage }
             let request = try await service.createRecoveryRequest(requesterPublicKey: pair.publicKey)
             guard started == generation else { return }; requests.removeAll { $0.id == request.id }; requests.append(request); requests.sort { $0.id < $1.id }; notice = L("Waiting for your helper and the separate notice.")
-        }
-    }
-    public func approve(_ request: MemberRecoveryRequest) async {
-        guard let session, request.recoverer == session.household, let packet = request.recovererPacket else { return }
-        await run {
-            let started = generation, pair = try vault.agreementKey(scope: scope(session.household), create: false); guard let pair else { throw MemberFailure.storage }
-            let inbound = MemberRecoveryPacketContext(purpose: "recoverer-share", owner: request.owner, recoverer: request.recoverer, reference: "configuration", epoch: request.epoch)
-            let clear = try MemberRecoveryPackets.open(packet, recipient: pair, context: inbound), share = try MemberRecoveryShare(participant: .recoverer, bytes: clear)
-            let outbound = MemberRecoveryPacketContext(purpose: "requester-release", owner: request.owner, recoverer: request.recoverer, reference: request.id, epoch: request.epoch)
-            let release = try MemberRecoveryPackets.seal(share.bytes, recipientPublicKey: request.requesterPublicKey, context: outbound)
-            let prepared = try await service.prepareRecoveryApproval(id: request.id, release: release), assertion = try await passkeys.authorise(prepared.ceremony, kind: .recovery)
-            guard started == generation else { return }; let result = try await service.approveRecovery(prepared, assertion: assertion)
-            requests.removeAll { $0.id == result.id }; requests.append(result); requests.sort { $0.id < $1.id }; notice = L("Your approval was recorded. It gives no access to everyday records.")
         }
     }
     public func finish(_ request: MemberRecoveryRequest) async {

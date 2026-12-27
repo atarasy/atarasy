@@ -61,6 +61,8 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import java.io.File
@@ -129,11 +131,11 @@ class MainActivity : ComponentActivity() {
             privateNode,
             passkeys,
             EncryptedFileRecoveryMaterialVault(File(noBackupFilesDir, "member-recovery-material"), installationCipher),
-            getString(R.string.atarasy_recovery_notice_channel).trim().ifEmpty { null },
         )
         androidRefresh = MemberAndroidRefresh(memberSessions, FirebaseRefreshRegistrationProvider(this))
         leaveService = MemberLeaveService(environment, memberSessions, acceptedOrigins = AndroidSigningOrigins.current(this))
-        leaveFlow = MemberLeaveFlow(leaveService, memberSessions, privateNode, passkeys, operationStore)
+        val deletionJournal = MemberLocalDeletionJournal(File(noBackupFilesDir, "member-local-deletion"), environment, installationCipher)
+        leaveFlow = MemberLeaveFlow(leaveService, memberSessions, privateNode, passkeys, operationStore, recoveryFlow::removeAccountMaterial, deletionJournal)
         val moveTarget = runCatching {
             val name = getString(R.string.atarasy_move_target_name).trim(); val origin = getString(R.string.atarasy_move_target_origin).trim()
             if (name.isEmpty() || origin.isEmpty()) null else MemberEnvironment.create(name, origin)
@@ -152,8 +154,18 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setContent {
             AtarasyApp(
-                onSignIn = authentication::signIn,
-                onRegister = authentication::register,
+                onSignIn = { if (leaveFlow.canAuthenticate()) authentication.signIn() else MemberAuthenticationResult.Failed(MemberFailure.Busy) },
+                onRegister = { if (leaveFlow.canAuthenticate()) authentication.register(it) else MemberAuthenticationResult.Failed(MemberFailure.Busy) },
+                onLogout = {
+                    try {
+                        memberSessions.logout()
+                    } finally {
+                        withContext(NonCancellable) {
+                            privateNode.lock()
+                            hostMoveFlow?.lock()
+                        }
+                    }
+                },
                 onLoadOffers = offers::listAll,
                 onLoadDetail = offers::detail,
                 onLoadReview = reviews::load,
@@ -178,12 +190,9 @@ class MainActivity : ComponentActivity() {
                 onApproveMandateChange = dialsFlow::approve,
                 onCancelMandateChange = dials::cancel,
                 onOpenPrivateNode = privateNode::open,
-                recoveryCanConfigure = recoveryFlow.noticeChannel != null,
                 onLoadRecovery = recoveryFlow::refresh,
                 onRegisterRecoveryKey = recoveryFlow::registerRecoveryKey,
-                onConfigureRecovery = recoveryFlow::configure,
                 onBeginRecovery = recoveryFlow::beginLostDeviceRecovery,
-                onApproveRecovery = recoveryFlow::approve,
                 onFinishRecovery = recoveryFlow::finish,
                 hostMoveAvailable = hostMoveFlow != null,
                 onSetHostMoveSession = { hostMoveFlow?.setSession(it); leaveFlow.setSession(it) },
@@ -193,6 +202,8 @@ class MainActivity : ComponentActivity() {
                 refreshEvents = MemberAndroidRefreshEvents.events,
                 onRefreshLeaveStatus = leaveFlow::refreshStatus,
                 onDeleteAccount = leaveFlow::deleteAccount,
+                initialLeaveState = leaveFlow.state,
+                onRetryLocalAccountDeletion = leaveFlow::retryLocalAccountDeletion,
                 onRequestAccountExport = leaveService::export,
             )
         }
@@ -213,6 +224,7 @@ private enum class PrivateNodeNotice { NONE, RECOVERY_REQUIRED, KEY_MISMATCH, TR
 @Composable
 fun AtarasyApp(
     onSignIn: suspend () -> MemberAuthenticationResult = { MemberAuthenticationResult.Failed(MemberFailure.Unavailable) },
+    onLogout: suspend () -> Boolean = { false },
     onRegister: suspend (String) -> MemberAuthenticationResult = { MemberAuthenticationResult.Failed(MemberFailure.Unavailable) },
     onLoadOffers: suspend (MemberSessionInfo) -> MemberOfferListResult = { throw MemberFailure.Unavailable },
     onLoadDetail: suspend (MemberOfferSummary) -> MemberOfferDetail = { throw MemberFailure.Unavailable },
@@ -238,12 +250,9 @@ fun AtarasyApp(
     onApproveMandateChange: suspend (PreparedMemberMandateChange) -> MemberDialsActionResult = { MemberDialsActionResult.Failed(MemberFailure.Unavailable) },
     onCancelMandateChange: suspend (String) -> MemberMandateChange = { throw MemberFailure.Unavailable },
     onOpenPrivateNode: suspend (MemberSessionInfo) -> MemberPrivateNodeState = { MemberPrivateNodeState.LOCKED },
-    recoveryCanConfigure: Boolean = false,
     onLoadRecovery: suspend () -> MemberRecoverySnapshot = { throw MemberFailure.Unavailable },
     onRegisterRecoveryKey: suspend (MemberSessionInfo) -> MemberRecoveryActionResult = { MemberRecoveryActionResult.Failed(MemberFailure.Unavailable) },
-    onConfigureRecovery: suspend (MemberSessionInfo, String) -> MemberRecoveryActionResult = { _, _ -> MemberRecoveryActionResult.Failed(MemberFailure.Unavailable) },
     onBeginRecovery: suspend (MemberSessionInfo) -> MemberRecoveryActionResult = { MemberRecoveryActionResult.Failed(MemberFailure.Unavailable) },
-    onApproveRecovery: suspend (MemberSessionInfo, MemberRecoveryRequest) -> MemberRecoveryActionResult = { _, _ -> MemberRecoveryActionResult.Failed(MemberFailure.Unavailable) },
     onFinishRecovery: suspend (MemberSessionInfo, MemberRecoveryRequest) -> MemberRecoveryActionResult = { _, _ -> MemberRecoveryActionResult.Failed(MemberFailure.Unavailable) },
     hostMoveAvailable: Boolean = false,
     onSetHostMoveSession: (MemberSessionInfo?) -> Unit = {},
@@ -253,6 +262,8 @@ fun AtarasyApp(
     refreshEvents: Flow<Unit> = emptyFlow(),
     onRefreshLeaveStatus: suspend () -> MemberLeaveState = { MemberLeaveState() },
     onDeleteAccount: suspend () -> MemberLeaveState = { MemberLeaveState() },
+    initialLeaveState: MemberLeaveState = MemberLeaveState(),
+    onRetryLocalAccountDeletion: suspend () -> MemberLeaveState = { MemberLeaveState() },
     onRequestAccountExport: suspend () -> MemberExport = { throw MemberFailure.Unavailable },
 ) {
     var selectedSection by rememberSaveable { mutableStateOf("Inbox") }
@@ -271,10 +282,20 @@ fun AtarasyApp(
     var privateNodeState by remember { mutableStateOf(MemberPrivateNodeState.LOCKED) }
     var privateNodeNotice by remember { mutableStateOf(PrivateNodeNotice.NONE) }
     var privateNodeBusy by remember { mutableStateOf(false) }
+    var signingOut by remember { mutableStateOf(false) }
+    var signOutUnconfirmed by remember { mutableStateOf(false) }
+    var localDeletion by remember { mutableStateOf(initialLeaveState) }
+    var localDeletionBusy by remember { mutableStateOf(false) }
     var refreshNotice by remember { mutableStateOf("") }
     var hintedRefresh by remember { mutableStateOf(false) }
     val accessSession = session?.takeIf { privateNodeState == MemberPrivateNodeState.READY }
     val privateNodeScope = rememberCoroutineScope()
+    suspend fun retryLocalAccountDeletion() {
+        if (localDeletionBusy) return
+        localDeletionBusy = true
+        try { localDeletion = onRetryLocalAccountDeletion() }
+        finally { localDeletionBusy = false }
+    }
     // The private node's own equivalent of iOS `MemberAccount.openPrivateNode`: distinguishes a
     // key mismatch (#41, `MemberFailure.KeyMismatch`) from any other, retryable failure, and
     // records which message the locked screen should show.
@@ -293,6 +314,8 @@ fun AtarasyApp(
             if (event == Lifecycle.Event.ON_STOP) {
                 session = null; privateNodeState = MemberPrivateNodeState.LOCKED; privateNodeNotice = PrivateNodeNotice.NONE; offers = null; sourcesIncomplete = false; selectedOffer = null; detail = null; review = null
                 onSetHostMoveSession(null)
+            } else if (event == Lifecycle.Event.ON_START) {
+                privateNodeScope.launch { retryLocalAccountDeletion() }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -373,6 +396,18 @@ fun AtarasyApp(
                         }
                     }
                     if (refreshNotice.isNotEmpty()) MemberCard("Updates", refreshNotice)
+                    if (session == null && localDeletion.phase == MemberLeavePhase.LOCAL_CLEANUP_PENDING) {
+                        MemberCard("Device cleanup", localDeletion.notice) {
+                            TextButton(enabled = !localDeletionBusy, onClick = {
+                                privateNodeScope.launch { retryLocalAccountDeletion() }
+                            }) { Text("Retry device cleanup") }
+                        }
+                    } else if (session == null && localDeletion.phase == MemberLeavePhase.DONE) {
+                        MemberCard("Account deleted", localDeletion.notice)
+                    }
+                    if (signOutUnconfirmed) {
+                        MemberCard(stringResource(R.string.account_sign_out), stringResource(R.string.account_sign_out_unconfirmed))
+                    }
                     if (session != null) {
                         // Three destinations (vault `80` §6.1): Inbox, Limits, Account. A result is
                         // reached from its offer or from Account, never from a fourth top-level list.
@@ -392,10 +427,14 @@ fun AtarasyApp(
                         )
                     } else if (selectedSection == "Account") {
                         when {
+                            signingOut -> MemberCard(stringResource(R.string.account_sign_out), stringResource(R.string.account_sign_out_pending))
+                            session == null && localDeletion.phase == MemberLeavePhase.LOCAL_CLEANUP_PENDING -> Unit
                             session == null -> MemberAccountCard(
                                 onSignIn = onSignIn,
                                 onRegister = onRegister,
                                 onSignedIn = { info ->
+                                    signOutUnconfirmed = false
+                                    localDeletion = MemberLeaveState()
                                     session = info; privateNodeState = openPrivateNodeAttempt(info)
                                     onSetHostMoveSession(info)
                                     refreshNotice = try {
@@ -413,8 +452,8 @@ fun AtarasyApp(
                             }
                             accountSection == "Recovery" -> MemberAccountSubScreen(title = stringResource(R.string.account_recovery), onBack = { accountSection = "Home" }) {
                                 MemberRecoveryCard(
-                                    session, privateNodeState, recoveryCanConfigure, onLoadRecovery, onRegisterRecoveryKey, onConfigureRecovery,
-                                    onBeginRecovery, onApproveRecovery,
+                                    session, privateNodeState, onLoadRecovery, onRegisterRecoveryKey,
+                                    onBeginRecovery,
                                     onFinish = { info, request -> onFinishRecovery(info, request).also { if (it is MemberRecoveryActionResult.Completed) privateNodeState = MemberPrivateNodeState.READY } },
                                 )
                             }
@@ -431,16 +470,14 @@ fun AtarasyApp(
                                 )
                             }
                             accountSection == "Delete" -> MemberAccountSubScreen(title = stringResource(R.string.account_delete_account), onBack = { accountSection = "Home" }) {
-                                // Deletion never touches the private node except locking it on
-                                // success (`MemberLeaveFlow.deleteAccount`), so it stays reachable
-                                // while the node is locked or needs recovery (#41): the way out a
-                                // locked screen must keep.
+                                // Deletion stays reachable when the private node is locked or needs recovery.
                                 MemberLeaveCard(
                                     session,
                                     onRefreshStatus = onRefreshLeaveStatus,
                                     onDeleteAccount = {
                                         onDeleteAccount().also {
-                                            if (it.phase == MemberLeavePhase.DONE) {
+                                            if (it.phase == MemberLeavePhase.DONE || it.phase == MemberLeavePhase.LOCAL_CLEANUP_PENDING) {
+                                                localDeletion = it
                                                 session = null; privateNodeState = MemberPrivateNodeState.LOCKED; privateNodeNotice = PrivateNodeNotice.NONE; onSetHostMoveSession(null); accountSection = "Home"
                                             }
                                         }
@@ -458,6 +495,19 @@ fun AtarasyApp(
                                 onOpenDelete = { accountSection = "Delete" },
                                 onSignOut = {
                                     session = null; privateNodeState = MemberPrivateNodeState.LOCKED; privateNodeNotice = PrivateNodeNotice.NONE; onSetHostMoveSession(null); selectedSection = "Account"; accountSection = "Home"
+                                    refreshNotice = ""
+                                    signingOut = true
+                                    privateNodeScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                        try {
+                                            signOutUnconfirmed = !onLogout()
+                                        } catch (failure: CancellationException) {
+                                            throw failure
+                                        } catch (_: Exception) {
+                                            signOutUnconfirmed = true
+                                        } finally {
+                                            signingOut = false
+                                        }
+                                    }
                                 },
                             )
                         }
@@ -652,6 +702,7 @@ private fun MemberLeaveCard(
                     }
                     MemberLeavePhase.SIGNING -> Text("Confirming with your passkey…")
                     MemberLeavePhase.DONE -> Text("Deleted. This device is now signed out.")
+                    MemberLeavePhase.LOCAL_CLEANUP_PENDING -> Unit
                     MemberLeavePhase.FAILED -> TextButton(enabled = !busy, onClick = { busy = true; scope.launch { state = onRefreshStatus(); busy = false } }) { Text("Check account status") }
                 }
                 if (state.notice.isNotEmpty()) Text(state.notice)
@@ -664,19 +715,15 @@ private fun MemberLeaveCard(
 private fun MemberRecoveryCard(
     session: MemberSessionInfo?,
     privateNodeState: MemberPrivateNodeState,
-    canConfigure: Boolean,
     onLoad: suspend () -> MemberRecoverySnapshot,
     onRegister: suspend (MemberSessionInfo) -> MemberRecoveryActionResult,
-    onConfigure: suspend (MemberSessionInfo, String) -> MemberRecoveryActionResult,
     onBegin: suspend (MemberSessionInfo) -> MemberRecoveryActionResult,
-    onApprove: suspend (MemberSessionInfo, MemberRecoveryRequest) -> MemberRecoveryActionResult,
     onFinish: suspend (MemberSessionInfo, MemberRecoveryRequest) -> MemberRecoveryActionResult,
 ) {
     var snapshot by remember(session) { mutableStateOf<MemberRecoverySnapshot?>(null) }
     var failed by remember(session) { mutableStateOf(false) }
     var busy by remember(session) { mutableStateOf(false) }
     var notice by remember(session) { mutableStateOf("") }
-    var recoverer by remember(session) { mutableStateOf("") }
     var refresh by remember(session) { mutableStateOf(0L) }
     val scope = rememberCoroutineScope()
     LaunchedEffect(session, refresh) {
@@ -725,18 +772,7 @@ private fun MemberRecoveryCard(
                     Text("Recoverer: ${current.configuration.recoverer ?: "Unavailable"}")
                     Text("Policy version ${current.configuration.epoch ?: 0}")
                 } else Text("Recovery has not been configured.")
-                OutlinedTextField(
-                    value = recoverer,
-                    onValueChange = { recoverer = it.trim() },
-                    enabled = !busy && privateNodeState == MemberPrivateNodeState.READY,
-                    label = { Text("Recoverer household reference") },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Button(
-                    enabled = !busy && canConfigure && privateNodeState == MemberPrivateNodeState.READY && recoverer.isNotEmpty() && recoverer != session.household,
-                    onClick = { val selected = recoverer; launchAction { onConfigure(it, selected) } },
-                ) { Text("Review and configure recovery") }
-                if (!canConfigure) Text("This build has no independently delivered recovery notice channel, so recovery configuration remains closed.")
+                Text("Setting up and approving recovery are temporarily unavailable.")
 
                 if (privateNodeState == MemberPrivateNodeState.RECOVERY_REQUIRED) {
                     Text("Restore this device", fontWeight = FontWeight.SemiBold)
@@ -752,9 +788,6 @@ private fun MemberRecoveryCard(
                             Text(request.state.replaceFirstChar { it.uppercase() }, fontWeight = FontWeight.SemiBold)
                             Text(if (request.owner == session.household) "Your recovery" else "Recovery requested by a person who named you")
                             Text("Policy version ${request.epoch}")
-                            if (request.recoverer == session.household && request.state == "pending") {
-                                Button(enabled = !busy, onClick = { launchAction { onApprove(it, request) } }) { Text("Review and approve recovery") }
-                            }
                             if (request.owner == session.household && request.state == "completed") {
                                 Button(enabled = !busy && privateNodeState == MemberPrivateNodeState.RECOVERY_REQUIRED, onClick = { launchAction { onFinish(it, request) } }) { Text("Install recovered key") }
                             }

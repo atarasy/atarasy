@@ -56,6 +56,7 @@ public extension MemberExport {
 /// was refused.
 public enum MemberLeaveError: Error, Equatable, Sendable {
     case blocked([MemberLeaveBlocker])
+    case localSessionNotRemoved(MemberLeft)
 }
 
 private enum LeaveWire {
@@ -184,13 +185,15 @@ public extension MemberClient {
         // `authorise(_:kind:)` already refused an expired ceremony before returning `assertion`,
         // matching how `retireHost` submits without a second expiry check.
         struct Input: Encodable { let preparation: String; let assertion: MemberPasskeyResponse }
-        let (reply, info) = try await read("/member/account/leave/submit", body: JSONEncoder().encode(Input(preparation: prepared.id, assertion: assertion)))
+        let body = try JSONEncoder().encode(Input(preparation: prepared.id, assertion: assertion))
+        let (reply, info) = try await read("/member/account/leave/submit", body: body, terminalHousehold: prepared.household)
         // A blocker found after the signature was verified: the server spent the review and
         // deleted nothing, so this is a refusal to show, not an unconfirmed result.
         try throwIfLeaveBlocked(reply)
         let value = try decode(MemberLeft.self, reply, keys: ["profile", "household", "leftAt", "deleted"])
-        guard value.profile == "atarasy.member-left.1", value.household == prepared.household, value.household == info.household, value.leftAt >= 0, value.leftAt <= Canonical.maximumInteger else { throw MemberFailure.scopeMismatch }
-        try removeRetiredLocalSession(info)
+        guard value.profile == "atarasy.member-left.1", value.household.utf8.elementsEqual(info.household.utf8), value.leftAt >= 0, value.leftAt <= Canonical.maximumInteger else { throw MemberFailure.scopeMismatch }
+        do { try await removeDeletedSession(household: info.household) }
+        catch { throw MemberLeaveError.localSessionNotRemoved(value) }
         return value
     }
     func exportAccount() async throws -> MemberExport {

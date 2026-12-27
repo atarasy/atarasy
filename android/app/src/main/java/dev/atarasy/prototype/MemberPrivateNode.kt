@@ -94,6 +94,7 @@ interface MemberPrivateNodeKeyVault {
     fun load(scope: String): ByteArray?
     fun create(scope: String): ByteArray
     fun install(scope: String, key: ByteArray)
+    fun forget(scope: String) {}
 }
 
 class EncryptedFilePrivateNodeKeyVault(private val directory: File, private val cipher: EnvelopeCipher) : MemberPrivateNodeKeyVault {
@@ -108,6 +109,14 @@ class EncryptedFilePrivateNodeKeyVault(private val directory: File, private val 
     }
     override fun install(scope: String, key: ByteArray) = synchronized(lock) {
         validate(scope); if (key.size != 32 || load(scope) != null) throw MemberFailure.Storage; write(scope, key)
+    }
+    override fun forget(scope: String) = synchronized(lock) {
+        validate(scope)
+        val temporary = Regex("\\.$scope\\.-?[0-9]+\\.tmp")
+        val files = directory.listFiles { file -> file.name == "$scope.key" || temporary.matches(file.name) } ?: throw MemberFailure.Storage
+        var failed = false
+        for (file in files) if (!file.delete() && file.exists()) failed = true
+        if (failed) throw MemberFailure.Storage
     }
     private fun write(scope: String, key: ByteArray) {
         val target = File(directory, "$scope.key"); val temporary = File(directory, ".$scope.${System.nanoTime()}.tmp")
@@ -187,11 +196,32 @@ class MemberPrivateNode(
     }
     suspend fun installRecoveredKey(key: ByteArray, expected: MemberSessionInfo) = mutex.withLock {
         if (state != MemberPrivateNodeState.RECOVERY_REQUIRED || key.size != 32) throw MemberFailure.Storage
-        val index = remote.records(); if (index.records.isEmpty()) throw MemberFailure.Storage; val codec = MemberPrivateNodeCrypto(key)
-        verify(index.records, codec, expected.household); vault.install(MemberPrivateNodeCodec.scope(environment, expected.household), key)
+        val index = remote.records()
+        if (index.records.isEmpty()) throw MemberFailure.Storage
+        installVerifiedKey(key, index.records, expected)
+    }
+    internal suspend fun installImportedKey(move: MemberPrivateNodeMove, expected: MemberSessionInfo) = mutex.withLock {
+        val records = remote.records().records
+        // The destination can assign its own timestamps. IDs, revisions and sealed contents must match.
+        if (move.target.isEmpty() || records.size != move.target.size ||
+            records.zip(move.target).any { (actual, imported) ->
+                actual.id != imported.id || actual.revision != imported.revision || actual.envelope != imported.envelope
+            }
+        ) throw MemberFailure.ScopeMismatch
+        if (vault.load(MemberPrivateNodeCodec.scope(environment, expected.household)) != null) throw MemberFailure.Storage
+        installVerifiedKey(move.key, records, expected)
+    }
+    private fun installVerifiedKey(key: ByteArray, records: List<MemberPrivateNodeRecord>, expected: MemberSessionInfo) {
+        val codec = MemberPrivateNodeCrypto(key)
+        verify(records, codec, expected.household)
+        vault.install(MemberPrivateNodeCodec.scope(environment, expected.household), key)
         session = expected; crypto = codec; state = MemberPrivateNodeState.READY
     }
     suspend fun lock() = mutex.withLock { lockInternal() }
+    suspend fun removeAccountKey(household: String) = mutex.withLock {
+        if (session?.household == household) lockInternal()
+        vault.forget(MemberPrivateNodeCodec.scope(environment, household))
+    }
     private fun lockInternal() { session = null; crypto = null; state = MemberPrivateNodeState.LOCKED }
     // A decrypt/auth failure here means this device's key is not the one that sealed the host's
     // existing records (a different device, or a reinstall that ended up with a colliding scope),

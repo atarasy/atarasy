@@ -160,12 +160,14 @@ public enum MemberHostMovePhase: String, Sendable { case idle, signingIntoTarget
             guard export.privateRecords == move.source else { throw MemberFailure.scopeMismatch }
             phase = .importing; let receipt = try await target.importHostMove(export, privateRecords: move.target); imported = true
             guard try await target.hostImportStatus(digest: export.digest) == receipt else { throw MemberFailure.scopeMismatch }
-            let targetState = try await targetNode.open(session: targetSession); guard targetState == .recoveryRequired else { throw MemberFailure.scopeMismatch }
-            try await targetNode.installRecoveredKey(move.key, session: targetSession)
+            try await targetNode.installImportedKey(move, session: targetSession)
             phase = .verifying
             let targetOffers = try await surface(target, presenters: targetSession.presenters), targetPermissions = try await target.permissionList(), originalPermissions = try await sourcePermissions
             guard sourceOffers == targetOffers, originalPermissions.household == targetPermissions.household, originalPermissions.permissions == targetPermissions.permissions, targetPermissions.household == sourceSession.household else { throw MemberFailure.scopeMismatch }
-            let proofReview = try await target.prepareHostImportAttestation(digest: export.digest), proof = try await targetPasskeys.authorise(proofReview.ceremony, kind: .hostMove), attestation = try await target.attestHostImport(proofReview, assertion: proof)
+            let proofReview = try await target.prepareHostImportAttestation(digest: export.digest)
+            guard proofReview.receipt == receipt else { throw MemberFailure.scopeMismatch }
+            let proof = try await targetPasskeys.authorise(proofReview.ceremony, kind: .hostMove)
+            let attestation = try await target.attestHostImport(proofReview, assertion: proof)
             self.targetSession = targetSession; self.exported = export; self.attestation = attestation; targetReceipt = receipt
             coverage = "\(targetOffers.details.count) offers, \(targetPermissions.permissions.count) permissions and \(move.target.count) encrypted private records verified on \(targetEnvironment.origin.host ?? targetEnvironment.origin.absoluteString)."
             phase = .readyToRetire; notice = L("The new host has everything. Your current host stays active until you close it.")

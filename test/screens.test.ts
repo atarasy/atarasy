@@ -61,6 +61,7 @@ const MEMBER = {
 };
 
 type Route = (path: string, method: string, body: unknown) => { status: number; body: unknown };
+const disconnectedBody = Symbol("disconnected response body");
 
 /** Render the screen against a set of answers, and hand back what it drew. */
 async function render(routes: Route, member: Record<string, unknown> | null = MEMBER) {
@@ -76,7 +77,10 @@ async function render(routes: Route, member: Record<string, unknown> | null = ME
     return {
       status,
       json: async () => body,
-      text: async () => (typeof body === "string" ? body : JSON.stringify(body)),
+      text: async () => {
+        if (body === disconnectedBody) throw new Error("response connection closed");
+        return typeof body === "string" ? body : JSON.stringify(body);
+      },
     } as unknown as Response;
   };
   // The bundle is the script `src/server.ts` serves, run the way a browser
@@ -95,18 +99,21 @@ async function render(routes: Route, member: Record<string, unknown> | null = ME
  * does not produce a real one, so what is proven here is what the member is
  * shown after a settle, and not that the settle verifies.
  */
-function stubAuthenticator(handle: ArrayBuffer | null = KEY.handle.buffer) {
+function stubAuthenticator(handle: ArrayBuffer | null = KEY.handle.buffer, onPrompt?: () => void) {
   const bytes = (n: number) => new Uint8Array(n).fill(1).buffer;
   // happy-dom's `navigator.credentials` is read-only, so it is redefined
   // rather than assigned.
   Object.defineProperty(globalThis.navigator, "credentials", {
     configurable: true,
     value: {
-      get: async () => ({
-        rawId: bytes(16),
-        // §13.2, question 55. The handle is what the screen signs with now.
-        response: { authenticatorData: bytes(37), clientDataJSON: bytes(64), signature: bytes(64), userHandle: handle },
-      }),
+      get: async () => {
+        onPrompt?.();
+        return {
+          rawId: bytes(16),
+          // §13.2, question 55. The handle is what the screen signs with now.
+          response: { authenticatorData: bytes(37), clientDataJSON: bytes(64), signature: bytes(64), userHandle: handle },
+        };
+      },
     },
   });
 }
@@ -175,6 +182,7 @@ const rowCand = (over: Record<string, unknown> = {}) => ({
 
 const offerRow = (over: Record<string, unknown> = {}) => ({
   id: "o-1",
+  household: MEMBER.household,
   presenter: "presenter-a",
   state: "presented",
   binding: "digital",
@@ -246,6 +254,22 @@ describe("the list, as a member sees it", () => {
     // was written, and asserting the surrounding copy alone did not see it.
     expect(text(app)).toContain("Nothing answered");
     expect(text(app)).not.toContain("engine_unreachable");
+  });
+
+  test("an offer outside the current household makes that source incomplete", async () => {
+    const app = await render((url) => {
+      if (url === "/config") return { status: 200, body: CONFIG };
+      if (url.startsWith("/api/offers?")) {
+        const offer = offerRow({
+          household: "different-fixture-household",
+          candidates: [rowCand({ name: "Different household’s tea" })],
+        });
+        return { status: 200, body: { offers: [offer] } };
+      }
+      return { status: 404, body: {} };
+    });
+    expect(text(app)).toContain("This list may be incomplete");
+    expect(text(app)).not.toContain("Different household’s tea");
   });
 
   test("a box the collection resolved offers no take-back, and a set the household signed does", async () => {
@@ -509,9 +533,13 @@ describe("what a member is shown when a decision never answers (item 2, IOS-10, 
    * load always finds the line still `offered`, since a line already
    * resolved is not offered a Keep button to press in the first place.
    */
-  async function decide(onDecisions: (body: unknown) => { status: number; body: unknown }, onApproval?: () => { status: number; body: unknown }) {
-    stubAuthenticator();
+  async function decide(onDecisions: (body: unknown) => { status: number; body: unknown }, onApproval?: () => { status: number; body: unknown }, options: {
+    reviewBody?: (body: Record<string, unknown>, read: number) => Record<string, unknown>;
+    onPrompt?: () => void;
+  } = {}) {
+    stubAuthenticator(KEY.handle.buffer, options.onPrompt);
     let decided = false;
+    let approvalReads = 0;
     const firstLoad = {
       status: 200,
       body: {
@@ -524,7 +552,11 @@ describe("what a member is shown when a decision never answers (item 2, IOS-10, 
       if (url === "/config") return { status: 200, body: CONFIG };
       if (url.startsWith("/api/offers?")) return { status: 200, body: { offers: [offerRow()] } };
       if (url.includes("/decisions") && method === "POST") { decided = true; return onDecisions(body); }
-      if (url.includes("/approval")) return decided && onApproval ? onApproval() : firstLoad;
+      if (url.includes("/approval")) {
+        if (decided && onApproval) return onApproval();
+        approvalReads++;
+        return { status: 200, body: options.reviewBody?.(firstLoad.body, approvalReads) ?? firstLoad.body };
+      }
       return { status: 404, body: {} };
     });
     [...app.querySelectorAll("button")].find((b) => text(b) === "Open")!.click();
@@ -538,6 +570,34 @@ describe("what a member is shown when a decision never answers (item 2, IOS-10, 
     return text(await settled());
   }
 
+  test("a changed carriage stops signing before the passkey prompt", async () => {
+    let prompts = 0;
+    let writes = 0;
+    const shown = await decide(() => { writes++; return { status: 200, body: { state: "decided" } }; }, undefined, {
+      reviewBody: (body, read) => read === 1 ? body : { ...body, carriage: 600 },
+      onPrompt: () => { prompts++; },
+    });
+    expect(shown).toContain("The terms changed while this review was open.");
+    expect(prompts).toBe(0);
+    expect(writes).toBe(0);
+  });
+
+  test("a change during the passkey prompt prevents submission even when the first recheck passed", async () => {
+    let prompts = 0;
+    let writes = 0;
+    const shown = await decide(() => { writes++; return { status: 200, body: { state: "decided" } }; }, undefined, {
+      reviewBody: (body, read) => {
+        if (read === 1) return body;
+        if (prompts) return { ...body, candidates: [candidate({ unit_price: 1250 })] };
+        return Object.fromEntries(Object.entries(body).reverse());
+      },
+      onPrompt: () => { prompts++; },
+    });
+    expect(shown).toContain("The terms changed while this review was open.");
+    expect(prompts).toBe(1);
+    expect(writes).toBe(0);
+  });
+
   test("a lost answer offers Check result and nothing else, never a fresh signature", async () => {
     const shown = await decide(() => ({ status: 0, body: {} }));
     expect(shown).toContain("Result not known yet");
@@ -545,10 +605,16 @@ describe("what a member is shown when a decision never answers (item 2, IOS-10, 
     expect(buttons(document.getElementById("app")!)).toEqual(["Check result", "Back"]);
   });
 
-  test("Check result reads the approval back and reports what was recorded, without posting a second decision", async () => {
+  test("successful headers followed by a disconnected body leave the decision unconfirmed", async () => {
+    const shown = await decide(() => ({ status: 200, body: disconnectedBody }));
+    expect(shown).toContain("Result not known yet");
+    expect(buttons(document.getElementById("app")!)).toEqual(["Check result", "Back"]);
+  });
+
+  test("a gateway error stays in read-back after returning to the offer, without posting a second decision", async () => {
     let decisionPosts = 0;
     const shown = await decide(
-      () => { decisionPosts++; return { status: 0, body: {} }; },
+      () => { decisionPosts++; return { status: 502, body: { error: "engine_unreachable" } }; },
       () => ({
         status: 200,
         body: {
@@ -561,6 +627,11 @@ describe("what a member is shown when a decision never answers (item 2, IOS-10, 
       })
     );
     expect(shown).toContain("Result not known yet");
+    [...document.querySelectorAll("button")].find((b) => text(b) === "Back")!.click();
+    await settled();
+    [...document.querySelectorAll("button")].find((b) => text(b) === "Open")!.click();
+    expect(text(await settled())).toContain("Result not known yet");
+    expect(buttons(document.getElementById("app")!)).toEqual(["Check result", "Back"]);
     [...document.querySelectorAll("button")].find((b) => text(b) === "Check result")!.click();
     const after = text(await settled());
     expect(after).toContain("Decision recorded");
@@ -841,15 +912,17 @@ describe("what a member is shown after signing a statement", () => {
   const LINE = { candidate: "c-1", product: "tea-a", merchant: "shop-x", maker: "made-by-tea", ships: "carrier-a", given_by: null, valence: "consumed", quantity: 1, unit_price: 1200, amount: 1200, disclosure: { merchant: "shop-x", product: null } };
 
   /** The list, then the statement, then Confirm, against whatever settle answers. */
-  async function sign(onSettle: (body: unknown) => { status: number; body: unknown }, onSettlement?: () => { status: number; body: unknown }) {
+  async function sign(onSettle: (body: unknown) => { status: number; body: unknown }, onSettlement?: () => { status: number; body: unknown }, observedCarriage?: (read: number) => number) {
     stubAuthenticator();
+    let statementReads = 0;
     const app = await render((url, method, body) => {
       if (url === "/config") return { status: 200, body: CONFIG };
       if (url.startsWith("/api/offers?")) {
         return { status: 200, body: { offers: [offerRow({ binding: "physical", state: "decided", candidates: [rowCand({ id: "c-1", valence: "consumed" })] })] } };
       }
       if (url.includes("/statement")) {
-        return { status: 200, body: { offer: "o-1", household: MEMBER.household, expires_at: 9_999_999_999_999, lines: [LINE], disclosures: [STANDING], carriage: 500 } };
+        statementReads++;
+        return { status: 200, body: { offer: "o-1", household: MEMBER.household, expires_at: 9_999_999_999_999, lines: [LINE], disclosures: [STANDING], carriage: observedCarriage?.(statementReads) ?? 500 } };
       }
       if (url.includes("/settlement")) return onSettlement ? onSettlement() : { status: 404, body: {} };
       if (url.includes("/settle") && method === "POST") return onSettle(body);
@@ -871,16 +944,18 @@ describe("what a member is shown after signing a statement", () => {
     expect(shown).toContain("¥1,200 charged");
   });
 
+  test("new statement terms must be reviewed before any settlement is posted", async () => {
+    let writes = 0;
+    const shown = await sign(() => { writes++; return { status: 200, body: { charged: 1200 } }; }, undefined,
+      (read) => read === 1 ? 500 : 600);
+    expect(shown).toContain("The terms changed while this review was open.");
+    expect(writes).toBe(0);
+  });
+
   test("a body that could not be read never becomes a figure", async () => {
-    // **The most severe thing round three found.** `api()` hands back an empty
-    // body for a `200` that was truncated or was not JSON, and `charged ?? 0`
-    // drew "Signed. ¥0 charged." over a settlement the engine had made at its
-    // real amount. Zero is a real figure here, so the member could not tell.
-    // A `200` carrying no charge is not a settlement this screen may report as
-    // one: the engine always names the figure, so anything else is something
-    // between the browser and the engine answering.
+    // The member can check the recorded result before trusting a charge or signing again.
     const shown = await sign(() => ({ status: 200, body: "<html>gateway</html>" }));
-    expect(shown).toContain("could not read");
+    expect(shown).toContain("Result not known yet");
     expect(shown).not.toContain("Signed.");
     expect(shown).not.toContain("¥0");
   });
@@ -1165,7 +1240,7 @@ describe("no protocol word reaches a member, in either language", () => {
     ];
     await bothLanguages(async () => {
       const app = await render((url) => {
-        if (url === "/config") return { status: 200, body: CONFIG };
+        if (url === "/config") return { status: 200, body: { presenters: [AGENT] } };
         if (url.startsWith("/api/offers?")) return { status: 200, body: { offers: [offerRow({ presenter: AGENT, candidates: [rowCand({ id: "c-1" })] })] } };
         if (url.includes("/_node/mandates/")) return { status: 200, body: FULL_MANDATE };
         if (url.includes("/approval")) {
@@ -1208,7 +1283,7 @@ describe("no protocol word reaches a member, in either language", () => {
     const LINE = { candidate: "c-1", product: "tea-a", merchant: AGENT, maker: MAKER, ships: CARRIER, given_by: null, valence: "consumed", quantity: 1, unit_price: 1200, amount: 1200, disclosure: { merchant: AGENT, product: null } };
     await bothLanguages(async () => {
       const app = await render((url) => {
-        if (url === "/config") return { status: 200, body: CONFIG };
+        if (url === "/config") return { status: 200, body: { presenters: [AGENT] } };
         if (url.startsWith("/api/offers?")) {
           return { status: 200, body: { offers: [offerRow({ presenter: AGENT, binding: "physical", state: "decided", candidates: [rowCand({ id: "c-1", valence: "consumed" })] })] } };
         }

@@ -52,6 +52,22 @@ class MemberAuthenticationTest {
         )) assertThrows(MemberFailure::class.java) { MemberAuthenticationWire.ceremony(changed.toByteArray(), environment, true, 1000) }
     }
 
+    @Test fun `JSON guard counts containers but ignores punctuation in text`() {
+        val sample = """{"title":"Brackets [ and quoted \"text\"","rows":[{"label":"One"}]}"""
+        MemberAuthenticationWire.checkJsonStructure(sample, uniqueKeys = true)
+        val nested = "[".repeat(64) + "null" + "]".repeat(64)
+        MemberAuthenticationWire.checkJsonStructure(nested)
+        assertThrows(MemberFailure.Malformed::class.java) { MemberAuthenticationWire.checkJsonStructure("[$nested]") }
+    }
+
+    @Test fun `JSON guard compares decoded field names within each object`() {
+        MemberAuthenticationWire.checkJsonStructure("""[{"name":"one"},{"name":"two"}]""", uniqueKeys = true)
+        val repeatedName = """{"name":"one","\u006eame":"two"}"""
+        assertThrows(MemberFailure.Malformed::class.java) {
+            MemberAuthenticationWire.checkJsonStructure(repeatedName, uniqueKeys = true)
+        }
+    }
+
     @Test fun `login verifies grant then session and persists only their exact common authority`() = runBlocking {
         val session = """{"id":"session-id","household":"key:house","presenters":["merchant"],"expiresAt":5000}"""
         val transport = AuthTransport(mutableListOf(

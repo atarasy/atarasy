@@ -9,9 +9,10 @@
  * What it cannot do is press the button; everything after the button is here.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { createHash, generateKeyPairSync, sign, type KeyPairKeyObjectResult } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, sign, type KeyPairKeyObjectResult } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { referenceTokenHeader } from "../src/reference-engine.js";
 import { canonicalDecisions, canonicalExport, canonicalLeave, canonicalWithdrawal, challengeFor, type Decision } from "../src/shared/canonical.js";
 import { canonicalMandate } from "../src/shared/mandate.js";
 import { spkiToPem, toBase64 } from "../src/shared/encoding.js";
@@ -23,6 +24,7 @@ const HUB_PORT = Number(process.env.HUB_PORT ?? 9701);
 const ENGINE = `http://localhost:${ENGINE_PORT}`;
 const HUB = `http://localhost:${HUB_PORT}`;
 const RP = "localhost";
+const referenceToken = randomBytes(32).toString("hex");
 const PRESENTER = "reference-merchant";
 /**
  * The two names the screen derives from a credential id, in the shape the hub
@@ -59,11 +61,18 @@ if (!existsSync(join(ENGINE_DIR, "src", "server.ts"))) {
 let engineProc: ReturnType<typeof Bun.spawn> | undefined;
 let hubProc: ReturnType<typeof Bun.spawn> | undefined;
 
+function fixtureFetch(url: string, options?: RequestInit) {
+  if (new URL(url).origin !== ENGINE) return fetch(url, options);
+  const headers = new Headers(options?.headers);
+  headers.set(referenceTokenHeader, referenceToken);
+  return fetch(url, { ...options, headers, redirect: "error" });
+}
+
 async function until(url: string) {
   for (let i = 0; i < 100; i++) {
     try {
-      const r = await fetch(url);
-      if (r.status < 500) return;
+      const r = await fixtureFetch(url);
+      if (r.ok) return;
     } catch {}
     await Bun.sleep(100);
   }
@@ -71,7 +80,7 @@ async function until(url: string) {
 }
 
 async function post(base: string, path: string, body: unknown) {
-  const r = await fetch(`${base}${path}`, {
+  const r = await fixtureFetch(`${base}${path}`, {
     method: "POST",
     headers: { "content-type": "application/json", "user-agent": "atarasy-test/0.0.0" },
     body: JSON.stringify(body),
@@ -215,7 +224,7 @@ async function placed(product = "tea-b"): Promise<{ id: string; candidates: { id
 beforeAll(async () => {
   engineProc = Bun.spawn(["bun", "src/server.ts"], {
     cwd: ENGINE_DIR,
-    env: childEnv({ PORT: String(ENGINE_PORT), VALENCE_EXPLORATION_RATE: "0.2", VALENCE_RECOVERY_GRACE_DAYS: "0", VALENCE_RP_ID: RP }),
+    env: childEnv({ PORT: String(ENGINE_PORT), VALENCE_REFERENCE_TOKEN: referenceToken, VALENCE_EXPLORATION_RATE: "0.2", VALENCE_RECOVERY_GRACE_DAYS: "0", VALENCE_RP_ID: RP, VALENCE_WEBAUTHN_ORIGINS: HUB }),
     stdout: "ignore",
     stderr: "inherit",
   });
@@ -281,7 +290,7 @@ beforeAll(async () => {
 
   hubProc = Bun.spawn(["bun", "src/server.ts"], {
     cwd: join(import.meta.dir, ".."),
-    env: childEnv({ PORT: String(HUB_PORT), VALENCE_ENGINE_URL: ENGINE, VALENCE_PRESENTERS: PRESENTER }),
+    env: childEnv({ ATARASY_SYNTHETIC_REFERENCE: "1", VALENCE_REFERENCE_TOKEN: referenceToken, PORT: String(HUB_PORT), VALENCE_ENGINE_URL: ENGINE, VALENCE_PRESENTERS: PRESENTER }),
     stdout: "ignore",
     stderr: "inherit",
   });
@@ -294,6 +303,24 @@ afterAll(() => {
 });
 
 describe("the hub in front of an engine", () => {
+  test("the engine rejects a direct request without the reference token", async () => {
+    const response = await fetch(`${ENGINE}/offers?household=fixture&presenter=fixture`);
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "request_unavailable" });
+  });
+
+  test("the reference hub accepts local same-origin requests and refuses browser requests from another site", async () => {
+    const accepted = await fetch(`${HUB}/config`, {
+      headers: { origin: HUB, "sec-fetch-site": "same-origin" },
+    });
+    expect(accepted.status).toBe(200);
+    const refused = await fetch(`${HUB}/config`, {
+      headers: { origin: "https://other.example", "sec-fetch-site": "cross-site" },
+    });
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toEqual({ error: "local_reference_only" });
+  });
+
   test("it says which presenters it asks, and serves the screen", async () => {
     const config = (await (await fetch(`${HUB}/config`)).json()) as { presenters: string[] };
     expect(config.presenters).toEqual([PRESENTER]);
@@ -548,7 +575,7 @@ describe("the hub in front of an engine", () => {
       body: JSON.stringify({ assertion: assertOver(canonicalWithdrawal(offer.id, (decided.body as { decided_at: number }).decided_at)) }),
     });
     expect(taken.status).toBe(200);
-    const back = (await (await fetch(`${ENGINE}/offers/${offer.id}`)).json()) as { state: string; candidates: { valence: string }[] };
+    const back = (await (await fixtureFetch(`${ENGINE}/offers/${offer.id}`)).json()) as { state: string; candidates: { valence: string }[] };
     expect(back.state).toBe("presented");
     expect(back.candidates.every((c) => c.valence === "offered")).toBe(true);
   });
@@ -599,7 +626,7 @@ describe("the hub in front of an engine", () => {
   test("an unreachable engine is reported as such, not as an empty answer", async () => {
     const dead = Bun.spawn(["bun", "src/server.ts"], {
       cwd: join(import.meta.dir, ".."),
-      env: childEnv({ PORT: String(HUB_PORT + 1), VALENCE_ENGINE_URL: "http://localhost:1", VALENCE_PRESENTERS: PRESENTER }),
+      env: childEnv({ ATARASY_SYNTHETIC_REFERENCE: "1", VALENCE_REFERENCE_TOKEN: referenceToken, PORT: String(HUB_PORT + 1), VALENCE_ENGINE_URL: "http://localhost:1", VALENCE_PRESENTERS: PRESENTER }),
       stdout: "ignore",
       stderr: "inherit",
     });
